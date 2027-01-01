@@ -30,7 +30,7 @@ All profiles below select `type = "lightning"`.
 | Profile | Backend | Inputs | Result |
 | --- | --- | --- | --- |
 | `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
-| `lightning-xphm` | `jax` | IMRPhenomXPHM with mode-by-mode binning and a compiled CPU kernel, here a simulated signal | Equal-weight draws in `samples.npz` |
+| `lightning-xphm` | `jax` | IMRPhenomXPHM with mode-by-mode binning and a compiled kernel, here a simulated signal | Equal-weight draws in `samples.npz` |
 | `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
 | `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
 | `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
@@ -792,7 +792,7 @@ Enables `ModeBinnedTransientLikelihoodFD`, relative binning for IMRPhenomXPHM th
 
 ```toml
 [likelihood.mode_binning]
-compiled = true     # compiled CPU kernel; false uses the portable JAX code
+compiled = true     # compiled kernel for the CPU or the GPU; false uses the portable JAX code
 # epsilon = 0.05    # largest change of the phase bound over a bin in rad (default)
 # n_phases = 1024   # phases of the average with phase_marginalization (default)
 

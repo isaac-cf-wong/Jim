@@ -421,7 +421,9 @@ def test_compiled_kernel_matches_the_portable_code(network, averaged, fixed):
     assert np.abs(found[good] - exact[good]).max() > 1e-3
 
 
-def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):
+def test_compiled_kernel_needs_a_known_platform_and_double_precision(
+    noise, monkeypatch
+):
     """The other platforms are refused before anything is built."""
     detectors, waveform = noise
 
@@ -432,8 +434,10 @@ def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):
 
     with jax.enable_x64(False), pytest.raises(ValueError, match="double precision"):
         build()
-    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    with pytest.raises(ValueError, match="needs the CPU backend of JAX, not 'gpu'"):
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    with pytest.raises(
+        ValueError, match="the CPU or the GPU backend of JAX, not 'tpu'"
+    ):
         build()
 
 
@@ -527,8 +531,33 @@ def test_the_average_accepts_a_spin_fixed_to_the_axis():
     assert likelihood.reference_parameters == expected | {"s1_x": 0.0, "s1_y": 0.0}
 
 
-def test_compiled_kernel_needs_a_compiler(monkeypatch):
+@pytest.mark.parametrize(("backend", "compiler"), [("cpu", "c\\+\\+"), ("gpu", "nvcc")])
+def test_compiled_kernel_needs_a_compiler(monkeypatch, backend, compiler):
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    monkeypatch.setattr(
+        mode_binning_native.shutil, "which", lambda name: f"/usr/bin/{name}"
+    )
     mode_binning_native.check_platform()
     monkeypatch.setattr(mode_binning_native.shutil, "which", lambda name: None)
-    with pytest.raises(ValueError, match="C\\+\\+ compiler"):
+    with pytest.raises(ValueError, match=f"compiler '{compiler}', which was not found"):
         mode_binning_native.check_platform()
+
+
+def test_panels_of_the_cuda_kernel_interpolate_a_smooth_function():
+    """The weights give a function at the check points and at the frequency of each mode."""
+    f = np.sort(np.r_[20.0, 1024.0, np.random.default_rng(0).uniform(20, 1024, 50)])
+    table = mode_binning_native._panels(f)
+    panels = table[: 20 * 28].reshape(20, 28)
+    modes = table[20 * 28 :].reshape(len(f), 4, 7)
+
+    def smooth(g):
+        return g ** (-5 / 3) + 0.1 / g
+
+    nodes, checks = panels[:, 1:7], panels[:, 7:10]
+    assert np.all((nodes > panels[:, :1]) & (checks[:, :1] >= 0.999 * panels[:, :1]))
+    found = np.einsum("pcn,pn->pc", panels[:, 10:].reshape(20, 3, 6), smooth(nodes))
+    np.testing.assert_allclose(found, smooth(checks), rtol=1e-6, atol=0.0)
+    chosen = smooth(nodes)[modes[..., 0].astype(int)]
+    found = np.sum(modes[..., 1:] * chosen, axis=-1)
+    expected = smooth(2 * f[:, None] / np.arange(1, 5))
+    np.testing.assert_allclose(found, expected, rtol=1e-6, atol=0.0)

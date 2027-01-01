@@ -17,6 +17,7 @@ from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
     _coprecessing_modes,
     _twist_modes,
     apply_polarization_rotation,
+    lal_M_sec,
     msa_angles_fail,
 )
 
@@ -198,12 +199,13 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             the closest frequency of the data. The first and the last frequency are always edges.
         phase_marginalization: Whether to average over the reference phase.
         n_phases: Number of phases of the average.
-        compiled: Whether to evaluate the likelihood with a compiled CPU kernel. It is generated
-            from the same functions, except that it interpolates the slow parts of the precession
-            angles. Points evaluated together share the choice of the nodes, so a value can
-            change with the rest of its batch, by less than the error of the interpolation. The
-            C++ compiler ``c++`` is needed, building takes about a minute, and the likelihood
-            then has no gradient. The waveform cache does not use the kernel.
+        compiled: Whether to evaluate the likelihood with a compiled kernel, for the CPU or for an
+            NVIDIA GPU. It is generated from the same functions, except that it interpolates the
+            slow parts of the precession angles. On the CPU, points evaluated together share the
+            choice of the nodes, so a value can change with the rest of its batch, by less than
+            the error of the interpolation. The compiler ``c++`` or ``nvcc`` is needed, building
+            takes a minute or two, and the likelihood then has no gradient. The waveform cache
+            does not use the kernel.
     """
 
     def __init__(
@@ -528,7 +530,40 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             ]
             return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
 
-        name = native.build(strain, binary, len(_PARAMETERS), self._f_ref)
+        def response(
+            point: Float[Array, " n_parameters"],
+            frequency: FloatScalar,
+            angles: Callable,
+        ) -> tuple[Array, ...]:
+            # Without _mode_waveform, because tracing the modes takes long.
+            params, frequencies = named(point), frequency[None]
+            masses_and_spins = self._binary(params)
+            plus, cross, angle = _twist_modes(
+                frequencies * lal_M_sec(*masses_and_spins[:2]),
+                *masses_and_spins,
+                params["phase_c"],
+                params["iota"],
+                self._f_ref,
+                jnp.ones((len(MODES), 1), dtype=complex),
+                angles,
+            )
+            plus, cross = apply_polarization_rotation(angle, plus, cross)
+            sky = {"p": plus.T, "c": cross.T}
+            values = [x.fd_response(frequencies, sky, params) for x in self.detectors]
+            return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
+
+        def modes(
+            point: Float[Array, " n_parameters"], frequency: FloatScalar
+        ) -> tuple[Array, ...]:
+            params = named(point)
+            values = _coprecessing_modes(
+                *self._binary(params), params["d_L"], frequency[None], self._f_ref
+            )[1].ravel()
+            return (jnp.stack([values.real, values.imag], axis=1).ravel(),)
+
+        name = native.build(
+            strain, response, modes, binary, len(_PARAMETERS), self._f_ref
+        )
         self._kernel_name = name
         tables = self._kernel_tables(self.freq_grid, self._summaries)
 
