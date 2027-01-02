@@ -178,6 +178,9 @@ def run(
     jax.config.update("jax_enable_x64", True)
 
     from jimgw.cli._config import PipelineConfig
+    from jimgw.cli._jax_cache import start_jax_cache
+
+    start_jax_cache()
 
     if _uses_native_profile(raw):
         from jimgw.cli._aligned import AlignedConfig, run_aligned

@@ -25,15 +25,24 @@ _CACHE_ERRORS = (
 )
 
 
-def _root():
-    location = os.environ.get("JIM_NATIVE_CACHE_DIR")
+def private_directory(variable: str, name: str) -> Path:
+    """Return a cache directory that only this user can use, and create it if needed.
+
+    Args:
+        variable: The environment variable with the absolute path of the directory.
+        name: The name of the directory in the cache directory of Jim, without this variable.
+
+    Returns:
+        Path: The directory.
+    """
+    location = os.environ.get(variable)
     if location:
         root = Path(location).expanduser()
     else:
         base = os.environ.get("XDG_CACHE_HOME")
-        root = (Path(base) if base else Path.home() / ".cache") / "jimgw" / "native"
+        root = (Path(base) if base else Path.home() / ".cache") / "jimgw" / name
     if not root.is_absolute():
-        raise ValueError("Expected an absolute native cache path")
+        raise ValueError(f"{variable} must be an absolute path")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = root.lstat()
     if (
@@ -41,7 +50,7 @@ def _root():
         or info.st_uid != os.geteuid()
         or info.st_mode & 0o077
     ):
-        raise ValueError("Native cache must be a private directory owned by this user")
+        raise ValueError("The cache must be a private directory owned by this user")
     return root
 
 
@@ -153,7 +162,7 @@ class NativeCache:
         self.status = "disabled"
         if os.name == "posix" and os.getenv("JIM_NATIVE_CACHE_DIR") != "off":
             try:
-                root = _root()
+                root = private_directory("JIM_NATIVE_CACHE_DIR", "native")
                 key = _key(flags, source, include)
                 path = root / (key + ".bin")
                 data = _read(path)

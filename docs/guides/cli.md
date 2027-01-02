@@ -367,6 +367,16 @@ Concurrent first runs can each compile a library.
 Jim publishes only complete entries.
 To free disk space, remove the `*.bin` files from Jim's native cache directory while no runs are using it.
 
+### Reuse the programs compiled by JAX
+
+`jim-run` lets JAX keep its compiled programs on disk, so a later run does not compile the same program again.
+Programs that contain the data of an event are only reused for the same data and settings.
+By default, Jim uses `$XDG_CACHE_HOME/jimgw/jax` or `~/.cache/jimgw/jax`, with a separate directory for each type of processor.
+Set `JIM_JAX_CACHE_DIR` to an absolute path to choose a different private directory, or to `off` for no cache.
+If you set `JAX_COMPILATION_CACHE_DIR`, Jim keeps your directory.
+Jim does not limit the size of the cache.
+To free disk space, remove the directory while no runs are using it.
+
 ### Choose the prior and schedule
 
 The three aligned-spin profiles generate Lightning configurations with a dedicated prior and sampling schedule.
