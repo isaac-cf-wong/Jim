@@ -30,7 +30,7 @@ All profiles below select `type = "lightning"`.
 | Profile | Backend | Inputs | Result |
 | --- | --- | --- | --- |
 | `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
-| `lightning-xphm` | `jax` | IMRPhenomXPHM with mode-by-mode binning and a compiled CPU kernel, here a simulated signal | Equal-weight draws in `samples.npz` |
+| `lightning-xphm` | `jax` | IMRPhenomXPHM with mode-by-mode binning and a compiled kernel, here a simulated signal | Equal-weight draws in `samples.npz` |
 | `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
 | `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
 | `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
@@ -300,8 +300,10 @@ Supply a common band with exactly the following arrays, repeating the H1 entries
 | `H1_strain` | Complex128 strain on the grid |
 | `H1_psd` | Positive float64 one-sided strain PSD on the grid, with optional positive infinity in a low-frequency prefix |
 | `H1_f` | Ten logarithmically spaced calibration frequencies in $\mathrm{Hz}$ |
-| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means and standard deviations |
+| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means, and standard deviations relative to the mean-corrected amplitude |
 | `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
+
+All calibration standard deviations must be from $10^{-5}$ to $10^3$.
 
 For example, write the arrays from your conditioning code with NumPy.
 
@@ -337,7 +339,9 @@ For native CPU and CUDA runs on Linux and macOS, `jim-run` looks for a compatibl
 Keep the compiler installed even for repeat runs.
 Jim uses it to check the build flags, target, toolchain and headers, including the generated ripple tables.
 Changes to those inputs trigger a new build.
-The cache stores only native code.
+For IMRPhenomXPHM, the cache also keeps the generated source code.
+It depends on the detectors and the settings, but not on the time or the data of the event, so a new event uses the same kernel.
+The cache stores no data and no results.
 Each invocation reads the current data and settings, runs inference and writes a new set of results.
 JAX compilation has a separate cache.
 
@@ -365,6 +369,17 @@ Concurrent first runs can each compile a library.
 Jim publishes only complete entries.
 To free disk space, remove the `*.bin` files from Jim's native cache directory while no runs are using it.
 
+### Reuse the programs compiled by JAX
+
+`jim-run` lets JAX keep its compiled programs on disk, so a later run does not compile the same program again.
+A new event can use many of them again if its data have the same duration and the settings are the same.
+By default, Jim uses `$XDG_CACHE_HOME/jimgw/jax` or `~/.cache/jimgw/jax`, with a separate directory for each type of processor.
+Set `JIM_JAX_CACHE_DIR` to an absolute path to choose a different private directory, or to `off` for no cache.
+If you set `JAX_COMPILATION_CACHE_DIR`, Jim keeps your directory.
+These choices also hold for samplers that write checkpoints.
+Jim does not limit the size of the cache.
+To free disk space, remove the directory while no runs are using it.
+
 ### Choose the prior and schedule
 
 The three aligned-spin profiles generate Lightning configurations with a dedicated prior and sampling schedule.
@@ -373,7 +388,7 @@ The mass prior is uniform in component masses within the configured support.
 The distance density scales as the square of the luminosity distance.
 The tidal model also requires `ra` and `dec` in radians and the upper bound `lambda_max` on each tidal deformability.
 The black hole model samples the sky.
-The likelihood marginalizes over phase and calibration and uses a phase-only score when the local calibration expansion is invalid.
+The likelihood marginalizes over the calibration errors and the phase, for calibration errors of any size.
 
 Each of `sampler.pilot` and `sampler.final` takes `live`, `delete` and `steps`.
 The first two specify live points and replacements per batch, and the last sets the moves per replacement.
@@ -550,6 +565,8 @@ PSD and ASD formats are described in the note on PSD and ASD files below.
 | `strain_files` | dict[str, path] | — | Map from individual detector name to strain file (any supported format) |
 | `psd_files` | dict[str, path] | — | Map from detector name to PSD file. Exactly one of `psd_files` and `asd_files` is required. |
 | `asd_files` | dict[str, path] | — | Map from detector name to ASD file. Exactly one of `psd_files` and `asd_files` is required. |
+| `calibration_files` | dict[str, path] | — | Calibration envelope of each detector, for `likelihood.mode_binning` (also with `type = "gwosc"`). |
+| `calibration_correction` | str | — | `"data"` if the envelopes correct the data, `"template"` if they correct the waveform. Required with `calibration_files`. |
 | `strain_channels` | dict[str, str] | `{}` | Channel name per detector for GWF/HDF5 files (e.g. `"H1:GDS-CALIB_STRAIN"`). If omitted, common LIGO/Virgo preset channel names are tried for `.gwf` files. |
 
 For `detectors = ["ET"]`, provide separate entries for `ET1`, `ET2` and `ET3` in `strain_files`, `strain_channels`, `psd_files` and `asd_files`.
@@ -790,7 +807,7 @@ Enables `ModeBinnedTransientLikelihoodFD`, relative binning for IMRPhenomXPHM th
 
 ```toml
 [likelihood.mode_binning]
-compiled = true     # compiled CPU kernel; false uses the portable JAX code
+compiled = true     # compiled kernel for the CPU or the GPU; false uses the portable JAX code
 # epsilon = 0.05    # largest change of the phase bound over a bin in rad (default)
 # n_phases = 1024   # phases of the average with phase_marginalization (default)
 
@@ -801,6 +818,8 @@ values = { M_c = 28.0, eta = 0.234, s1_x = 0.4, s1_y = -0.2, s1_z = 0.3, s2_x = 
 
 - **Reference:** it must be close to the best fit, because the bins are accurate only near it. There is no search for it. `values` are in likelihood space, with `eta` and Cartesian spins.
 - **Correction after the run:** each sample is evaluated again on every frequency, and the samples are drawn again by the ratio of the two likelihoods. `log_Z` and `ess` in `diagnostics.json` are corrected too. `binning_efficiency` is the share of the samples that the correction keeps. Below 0.4, Jim logs a warning. Do not use such a run: choose a reference closer to the best fit or a smaller `epsilon`. The correction cannot bring back a region that the bins suppressed.
+- **Detectors at one site:** a network such as the ET triangle cannot tell eight sky positions apart, and the sampler finds their shares only roughly. After the run, each sample is drawn again among its eight positions, by likelihood and prior. `site_moved` in `diagnostics.json` is the share of the samples that changed position, which is about 7/8 if all eight are equally likely. This needs `phase_marginalization` and priors on `ra`, `dec`, `psi`, `theta_jn`, `phi_jl` and the time.
+- **Calibration errors:** with `calibration_files` in `[data]`, the sampler uses the mean calibration. After the run, each sample is weighted by its likelihood averaged over the calibration errors, and the samples are drawn again. `log_Z` and `ess` are corrected too. `calibration_efficiency` is the share of the samples that these weights keep, and a low value gives a warning.
 - **Check after the run:** up to 256 of the corrected samples are compared with the portable code on every frequency. `checked_largest_difference` is the largest difference of the log likelihood. Above 0.5, Jim logs a warning.
 - **Binaries without precession angles:** for about 0.2% of binaries with isotropic spins, the angles of IMRPhenomXPHM have no usable solution. Their likelihood is zero. LALSimulation finds the same binaries and changes to other angles.
 - **Averaged phase:** `phase_marginalization = true` needs a prior that does not change when both in-plane spins turn by the same angle. Use the spin angles as in the profile, a `uniform_sphere` prior for each spin, or its magnitude and angles with a uniform `s1_phi` or `s2_phi` over 2π. Priors on `s1_x`, `s1_y`, `s2_x` or `s2_y` are refused. So are fixed values of them, unless both components of that spin are fixed to zero.

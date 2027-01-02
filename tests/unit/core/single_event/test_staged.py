@@ -988,7 +988,7 @@ def test_native_chain(tmp_path):
 
 
 def test_native_calibration(tmp_path):
-    """Check independent detectors, zero radius, high SNR and both fallback branches."""
+    """Check independent detectors, zero radius, high SNR and shifts of several widths."""
     from jimgw.core.single_event.aligned import native
 
     kernels = native.register(*_build(tmp_path))
@@ -1040,10 +1040,14 @@ def test_native_calibration(tmp_path):
         ]
         return native.calibration(sums, jnp.ones(2), kernels)
 
-    for dz, dh in [(0.0, 3.0), (2.0, 0.0)]:
-        result = special(dz, dh)
-        assert not result.valid and result.phase_fallback() == -1.0
-    assert special(0.0, 2.999).valid
+    # With no curvature, a linear power shifts one amplitude error and nothing else.
+    for shift in (0.0, 2.999, 3.0, 30.0):
+        result = special(0.0, shift)
+        assert result.valid
+        np.testing.assert_allclose(result.value, shift**2 / 2 - 1.0, rtol=1e-12)
+        np.testing.assert_allclose(result.peak, shift, rtol=1e-12, atol=1e-12)
+    # The match enters through the phase: a mean of exp(|2 n|^2 / 2) for a unit vector n.
+    np.testing.assert_allclose(special(2.0, 0.0).value, 1.0, rtol=1e-12)
     with pytest.raises(ValueError, match="one to three"):
         native.calibration([], sigmas=sigma, kernels=kernels)
     with pytest.raises(ValueError, match="registered"):
@@ -1196,7 +1200,6 @@ def test_whole_walk(tidal, tmp_path, phase_fit):
         np.array([0, 1, 2, 5, 7]),
         bin_kernel=fused.register_bins(*built, project=True),
         density_kernels=kernels,
-        phase_fallback=True,
         walk_tables=tables,
     )
     lo, hi = np.asarray(bounds).T
@@ -1320,7 +1323,6 @@ def native_guard_inputs(tmp_path_factory):
         np.array([0, 1, 2, 5, 7]),
         bin_kernel=fused.register_bins(*built, project=True),
         density_kernels=native.register(*built),
-        phase_fallback=True,
         walk_tables=tables,
     )
     lo, hi = np.asarray(bounds).T

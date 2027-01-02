@@ -1,6 +1,7 @@
 """Native library reuse, invalidation and recovery without a GPU."""
 
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -149,6 +150,8 @@ def test_concurrent_publication(tmp_path):
 
 def test_fresh_processes(tmp_path, monkeypatch):
     """Build and load real native code from separate Python interpreters."""
+    if not shutil.which("c++"):
+        pytest.skip("C++ compiler unavailable")
     monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", str(tmp_path / "cache"))
     code = """
 import ctypes, sys
@@ -199,3 +202,30 @@ def test_cache_failures_are_optional(build, monkeypatch):
     monkeypatch.setattr(native_cache, "_publish", full)
     assert invoke() == ("unavailable", b"object 2")
     assert not list(root.iterdir())
+
+
+def test_generated_code_is_kept_until_something_changes(monkeypatch, tmp_path):
+    """The code is generated again for another identity, other code of Jim or ripple, or no cache."""
+    monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", str(tmp_path / "cache"))
+    made = []
+
+    def generate():
+        made.append(len(made))
+        return f"code {len(made)}"
+
+    def code(*identity):
+        return native_cache.generated_code(identity, generate)
+
+    assert [code("a", 1.0), code("a", 1.0), code("a", 2.0)] == ["code 1"] * 2 + [
+        "code 2"
+    ]
+    entry = next((tmp_path / "cache").glob("*.src"))
+    entry.write_bytes(entry.read_bytes() + b"x")
+    assert len({code("a", 1.0), code("a", 2.0)}) == 2
+    assert len(made) == 3
+    monkeypatch.setattr(native_cache, "_packages", lambda: "other code")
+    code("a", 1.0)
+    assert len(made) == 4
+    monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", "off")
+    code("a", 1.0)
+    assert len(made) == 5

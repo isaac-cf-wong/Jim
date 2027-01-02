@@ -1,8 +1,12 @@
+import os
+
 import pytest
 from jax import config
 from jax.experimental.compilation_cache import compilation_cache
 
 config.update("jax_enable_x64", True)
+# Tests must not fill the cache of the user.
+os.environ["JIM_JAX_CACHE_DIR"] = "off"
 
 
 @pytest.fixture(autouse=True)

@@ -1,5 +1,5 @@
 // Includes code adapted from gw-speed-limit (arXiv:2612.28780). See NOTICE.md.
-// Fast SIMD float32 CPU aligned walk with fp64 banded calibration marginalization.
+// Fast SIMD float32 CPU aligned walk with an fp64 banded integral over the calibration.
 // Uses Structure-of-Arrays (SoA) edge/bin tables transposed once per stage so GCC/Clang
 // auto-vectorizes waveform evaluation, phasors and bin contractions with #pragma omp simd.
 #pragma once
@@ -143,104 +143,115 @@ inline FastCpuTables build_fast_cpu_tables(const FastConfigF32& cfg, const float
   return t;
 }
 
-inline double cpu_banded_marginal_f64(const FastCpuTables& tab, double z_re, double z_im,
-                                      double h_tot, const double (*local_re)[10],
-                                      const double (*local_im)[10], const double (*local_h)[10],
-                                      const double (*local_g)[10][4], const double (*fac)[3]) {
-  const auto ps = phase_stats(z_re, z_im);
-  const double base = ps.value - 0.5 * h_tot;
-  if (!std::isfinite(base)) return NAN;
-  const double az = std::hypot(z_re, z_im);
-  const double u_re = az > 0.0 ? z_re / az : 1.0;
-  const double u_im = az > 0.0 ? z_im / az : 0.0;
-  const double r = az > 0.0 ? (ps.x * u_re + ps.y * u_im) : 0.0;
+// The rule of phase_integral with tabulated angles.
+struct PhaseCircle {
+  static constexpr int size = 4096;
+  double c[size], s[size];
+  PhaseCircle() {
+    for (int i = 0; i < size; ++i) {
+      const double angle = kPhaseTurn * i / size;
+      c[i] = std::cos(angle);
+      s[i] = std::sin(angle);
+    }
+  }
+};
 
-  double xg[kFastCpuBlocks][10], xv[kFastCpuBlocks][10], xw[kFastCpuBlocks][10];
-  double uvv = 0, uvw = 0, uww = 0, uvg = 0, uwg = 0, gg = 0, logdet = 0;
+// Trapezoidal rule around a single peak, with the points 1.4 widths apart.
+// The rule has a relative error of 1e-4, and the tails left out are smaller.
+inline double local_phase_integral(const PhaseForm& f) {
+  double angle = std::atan2(f.a1, f.a0), bend = 0.0, c, s;
+  for (int i = 0; i < 4; ++i) {
+    c = std::cos(angle);
+    s = std::sin(angle);
+    bend = -f.a0 * c - f.a1 * s + (f.s11 - f.s00) * (c * c - s * s) - 4.0 * f.s01 * c * s;
+    if (i < 3)
+      angle -= (-f.a0 * s + f.a1 * c + (f.s11 - f.s00) * c * s + f.s01 * (c * c - s * s)) / bend;
+  }
+  const double top = f.value(c, s), step = 1.4 / std::sqrt(-bend);
+  const double turn_c = std::cos(step), turn_s = std::sin(step);
+  double sum = 1.0;
+  for (int side = -1; side <= 1; side += 2) {
+    double x = c, y = s;
+    for (int i = 0; i < 6; ++i) {
+      const double next = x * turn_c - side * y * turn_s;
+      y = y * turn_c + side * x * turn_s;
+      x = next;
+      sum += std::exp(f.value(x, y) - top);
+    }
+  }
+  return top + std::log(sum * step / kPhaseTurn);
+}
+
+inline double cpu_phase_integral(const PhaseForm& f) {
+  if (f.single()) return local_phase_integral(f);
+  static const PhaseCircle circle;
+  const int count = f.points(20), stride = PhaseCircle::size / count;
+  double logs[PhaseCircle::size];
+  double top = -INFINITY;
+#ifdef _OPENMP
+#pragma omp simd reduction(max : top)
+#endif
+  for (int i = 0; i < count; ++i) {
+    logs[i] = f.value(circle.c[i * stride], circle.s[i * stride]);
+    top = std::max(top, logs[i]);
+  }
+  double sum = 0.0;
+  for (int i = 0; i < count; ++i)
+    if (logs[i] > top - 40.0) sum += std::exp(logs[i] - top);
+  return top + std::log(sum / count);
+}
+
+// Integrate over the calibration for each orbital phase, and then over the phase.
+// At a fixed phase the log likelihood is a parabola in the errors of a linear
+// calibration factor. Its curvature is that of the prior plus the power of the
+// template, so this integral always exists.
+inline double cpu_calibration_first(const FastCpuTables& tab, double z_re, double z_im,
+                                    double h_tot, const double (*local_re)[10],
+                                    const double (*local_im)[10], const double (*local_h)[10],
+                                    const double (*local_g)[10][4], const double (*fac)[3]) {
+  double form[6] = {}, logdet = 0.0;
   for (int blk = 0; blk < tab.blocks; ++blk) {
     const int d = blk >> 1, part = blk & 1;
     const double f_re = fac[d][0], f_im = fac[d][1], f2 = fac[d][2];
-    double g[10], v[10], w[10], L[10][4], inv[10];
+    double l[10][4], inv[10], rhs[3][10], y[3][10];
     for (int k = 0; k < 10; ++k) {
       const double zr = f_re * local_re[d][k] - f_im * local_im[d][k];
       const double zi = f_re * local_im[d][k] + f_im * local_re[d][k];
-      const double ar = u_re * zr + u_im * zi, ai = u_re * zi - u_im * zr;
-      w[k] = part == 0 ? ar : ai;
-      v[k] = part == 0 ? ai : -ar;
-      g[k] = part == 0 ? (r * ar - f2 * local_h[d][k]) : (r * ai);
+      rhs[0][k] = part == 0 ? zr : -zi;
+      rhs[1][k] = part == 0 ? zi : zr;
+      rhs[2][k] = part == 0 ? -f2 * local_h[d][k] : 0.0;
       for (int off = 0; off < 4; ++off)
-        L[k][off] = f2 * local_g[d][k][off] + tab.prior_prec[blk][k][off];
+        l[k][off] = f2 * local_g[d][k][off] + tab.prior_prec[blk][k][off];
     }
     logdet -= tab.prior_logdet[blk];
     for (int j = 0; j < 10; ++j) {
-      double a = L[j][0];
-      for (int k = (j > 3 ? j - 3 : 0); k < j; ++k) a -= L[k][j - k] * L[k][j - k];
-      if (!(a > 0.0) || !std::isfinite(a)) return base;
-      const double l = std::sqrt(a);
-      L[j][0] = l;
-      inv[j] = 1.0 / l;
-      logdet += std::log(l);
+      double a = l[j][0];
+      for (int k = (j > 3 ? j - 3 : 0); k < j; ++k) a -= l[k][j - k] * l[k][j - k];
+      if (!(a > 0.0) || !std::isfinite(a)) return NAN;
+      const double root = std::sqrt(a);
+      l[j][0] = root;
+      inv[j] = 1.0 / root;
+      logdet += std::log(root);
       for (int i = j + 1; i < 10 && i < j + 4; ++i) {
-        double b = L[j][i - j];
-        for (int k = (i > 3 ? i - 3 : 0); k < j; ++k) b -= L[k][i - k] * L[k][j - k];
-        L[j][i - j] = b * inv[j];
+        double b = l[j][i - j];
+        for (int k = (i > 3 ? i - 3 : 0); k < j; ++k) b -= l[k][i - k] * l[k][j - k];
+        l[j][i - j] = b * inv[j];
       }
     }
-    // Solve L L^T x = rhs with three subdiagonals in column storage.
-    const auto solve = [&](const double* rhs, double* x) {
+    // Forward substitution. The products of its results give the form.
+    for (int side = 0; side < 3; ++side) {
       for (int row = 0; row < 10; ++row) {
-        double value = rhs[row];
-        for (int col = std::max(0, row - 3); col < row; ++col)
-          value -= L[col][row - col] * x[col];
-        x[row] = value * inv[row];
+        double value = rhs[side][row];
+        for (int col = std::max(0, row - 3); col < row; ++col) value -= l[col][row - col] * y[side][col];
+        y[side][row] = value * inv[row];
       }
-      for (int row = 9; row >= 0; --row) {
-        double value = x[row];
-        for (int col = row + 1; col <= std::min(row + 3, 9); ++col)
-          value -= L[row][col - row] * x[col];
-        x[row] = value * inv[row];
-      }
-    };
-    solve(g, xg[blk]);
-    solve(v, xv[blk]);
-    solve(w, xw[blk]);
-    const auto accumulate = [](double& sum, const double* left, const double* right) {
-      for (int node = 0; node < 10; ++node)
-        sum += left[node] * right[node];
-    };
-    accumulate(uvv, v, xv[blk]);
-    accumulate(uvw, v, xw[blk]);
-    accumulate(uww, w, xw[blk]);
-    accumulate(uvg, v, xg[blk]);
-    accumulate(uwg, w, xg[blk]);
-    accumulate(gg, g, xg[blk]);
-  }
-  const double c0 = az > 0.0 ? (r / az) : 0.5;
-  const double c1 = 1.0 - c0 - r * r;
-  const double k00 = 1.0 - c0 * uvv, k01 = -c0 * uvw;
-  const double k10 = -c1 * uvw, k11 = 1.0 - c1 * uww;
-  const double det = k00 * k11 - k01 * k10;
-  if (!(det > 0.0 && k00 + k11 > 0.0)) return base;
-  const double r0 = c0 * uvg, r1 = c1 * uwg;
-  const double y0 = (k11 * r0 - k01 * r1) / det;
-  const double y1 = (k00 * r1 - k10 * r0) / det;
-  double worst = 0.0;
-  for (int blk = 0; blk < tab.blocks; ++blk) {
-    double sol[10];
-    for (int j = 0; j < 10; ++j) sol[j] = xg[blk][j] + xv[blk][j] * y0 + xw[blk][j] * y1;
-    for (int k = 0; k < 10; ++k) {
-      double s = 0.0;
-      for (int i = 0; i < 5; ++i) {
-        const int j = k - 2 + i;
-        if (j >= 0 && j < 10) s += tab.prior_map[blk][k][i] * sol[j];
-      }
-      if (!std::isfinite(s)) return base;
-      worst = std::max(worst, std::abs(s));
     }
+    for (int i = 0, slot = 0; i < 3; ++i)
+      for (int j = i; j < 3; ++j, ++slot)
+        for (int k = 0; k < 10; ++k) form[slot] += y[i][k] * y[j][k];
   }
-  if (worst >= 3.0) return base;
-  const double val = base + 0.5 * (gg + uvg * y0 + uwg * y1) - logdet - 0.5 * std::log(det);
-  return std::isfinite(val) ? val : base;
+  const PhaseForm phase{z_re + form[2], z_im + form[4], form[0], form[1], form[3]};
+  return cpu_phase_integral(phase) + 0.5 * (form[5] - h_tot) - logdet;
 }
 
 // Keep two-site scratch at its original size. The handlers validate the
@@ -427,8 +438,8 @@ inline void fast_cpu_walk_row_impl(const Walk& walk, const FastConfigF32& cfg, c
       }
     }
 
-    const double log_l =
-        cpu_banded_marginal_f64(tab, z_re, z_im, h_tot, local_re, local_im, local_h, local_g, fac);
+    const double log_l = cpu_calibration_first(tab, z_re, z_im, h_tot, local_re, local_im, local_h,
+                                               local_g, fac);
     const float score = static_cast<float>(log_l + pt.log_prior + cfg.box_log_vol);
     if (!std::isfinite(score) && !(score < 0.0f)) bad = true;
     if (std::isfinite(score) && score > lstar) {

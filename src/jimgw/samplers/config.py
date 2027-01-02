@@ -7,6 +7,7 @@ Each sampler has its own ``*Config`` class discriminated by a ``type`` literal;
 """
 
 import logging
+import os
 import pickle
 import time
 import warnings
@@ -18,7 +19,12 @@ import numpy as np
 from jax.experimental.compilation_cache import compilation_cache
 from pydantic import BaseModel, Discriminator, Field, field_validator, model_validator
 
+from jimgw.core.single_event.native_cache import check_private
+
 logger = logging.getLogger(__name__)
+
+# The directories of JAX that samplers have set, and not the user.
+_checkpoint_caches: set[str] = set()
 
 
 class BaseSamplerConfig[SamplerType: str](BaseModel):
@@ -118,13 +124,28 @@ class _CheckpointMixin(BaseModel):
         ``jax_persistent_cache_min_compile_time_secs`` to ``0.0`` so that all
         compilations are cached regardless of their duration.
 
-        No-op if ``checkpoint_dir`` is ``None``.  Safe to call multiple times.
+        No-op if ``checkpoint_dir`` is ``None``, if ``JIM_JAX_CACHE_DIR`` is ``off``, or if JAX
+        already has a directory that this method did not set, such as that of ``jim-run`` or of
+        the user.  A directory that others can use is refused with a warning.  Safe to call
+        multiple times.
         """
-        if self.checkpoint_dir is None:
+        if self.checkpoint_dir is None or os.environ.get("JIM_JAX_CACHE_DIR") == "off":
+            return
+        current = jax.config.jax_compilation_cache_dir
+        if current and current not in _checkpoint_caches:
             return
 
         cache_dir = self.checkpoint_dir / "jax_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # Programs are executable code, so only this user may write them.
+        try:
+            cache_dir.mkdir(mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                check_private(cache_dir)
+        except (OSError, ValueError) as exc:
+            logger.warning("JAX cache %s unavailable (%s).", cache_dir, exc)
+            return
+        _checkpoint_caches.add(str(cache_dir))
         if jax.config.jax_compilation_cache_dir != str(cache_dir):
             # Changing the setting alone leaves JAX's previous cache handle open.
             compilation_cache.reset_cache()

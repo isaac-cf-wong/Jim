@@ -305,7 +305,6 @@ def _summarize(
     idx,
     *,
     allow_cutoff=False,
-    phase_fallback=False,
     bin_kernel=None,
     density_kernels=None,
     walk_tables=None,
@@ -348,9 +347,7 @@ def _summarize(
 
             result = calibration(sums, band.sigmas, density_kernels)
         inside = jnp.all((x > lo) & (x < hi))
-        if phase_fallback:
-            return jnp.where(inside, result.phase_fallback(), jnp.nan)
-        return jnp.where(inside & result.valid, result.value, jnp.nan)
+        return jnp.where(inside, result.value, jnp.nan)
 
     jax.block_until_ready((tables, grid, references))
     if walk_tables is not None:
@@ -629,7 +626,6 @@ def pilot_tables(
     model,
     fiducial,
     *,
-    phase_fallback=False,
     bin_kernel=None,
     density_kernels=None,
     walk_tables=None,
@@ -647,8 +643,6 @@ def pilot_tables(
     if fast_tables is not None:
         fast_tables.append(summary)
     sum_kwargs = {}
-    if phase_fallback:
-        sum_kwargs["phase_fallback"] = True
     if bin_kernel is not None:
         sum_kwargs["bin_kernel"] = bin_kernel
     if density_kernels is not None:

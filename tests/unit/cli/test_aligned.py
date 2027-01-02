@@ -199,6 +199,119 @@ def test_refused_options(tmp_path, profile, backend, options, name):
     assert name in result.output
 
 
+@pytest.mark.parametrize(
+    ("backend", "options", "section", "changes", "message"),
+    [
+        (
+            "cpu",
+            {"shared_initial_shape": True},
+            "sampler",
+            {"final": {"live": 4096, "delete": 512, "steps": 8}},
+            "shared_initial_shape",
+        ),
+        (
+            "cuda",
+            {"final_edge_fit": True},
+            "sampler",
+            {"final": {"live": 4096, "delete": 2048, "steps": 1}, "max_iter": 128},
+            "1024",
+        ),
+        (
+            "cuda",
+            {"final_edge_fit": True},
+            "prior",
+            {"M_c": [30.0, 30.000001]},
+            "prior.M_c",
+        ),
+    ],
+)
+def test_check_refuses_what_the_run_refuses(
+    tmp_path, backend, options, section, changes, message
+):
+    path, raw = template(tmp_path)
+    configure(raw, backend, options)
+    raw[section].update(changes)
+    path.write_text(tomli_w.dumps(raw))
+    np.savez(tmp_path / raw["data"]["path"], **band(raw))
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_saved_files(tmp_path, monkeypatch, fault):
+    """Save the settings that were validated, and all files at once or none."""
+    from pathlib import Path
+
+    from jimgw.cli import _aligned
+
+    path, raw = template(tmp_path)
+    np.savez(tmp_path / raw["data"]["path"], **band(raw))
+    original = path.read_bytes()
+    dest = tmp_path / raw["output"]["dir"]
+    prepare = _aligned.prepare
+
+    def edit_during_check(*args):
+        path.write_text("seed = 0")
+        return prepare(*args)
+
+    def write(out, *args):
+        for name in ("posterior.npz", "summary.json"):
+            (out / name).touch()
+
+    def fail(*args):
+        raise OSError("The disk is full")
+
+    monkeypatch.setattr(_aligned, "prepare", edit_during_check)
+    monkeypatch.setattr(_aligned, "_sample", lambda *_: (None, 0.0, "device", "hit"))
+    monkeypatch.setattr(_aligned, "_write_results", write)
+    if fault:
+        monkeypatch.setattr(Path, "rename", fail)
+    result = CliRunner().invoke(app, [str(path)])
+    if fault:
+        assert result.exit_code != 0
+        assert not dest.exists()
+        return
+    assert result.exit_code == 0, result.output
+    names = {"config.toml", "posterior.npz", "summary.json"}
+    assert {p.name for p in dest.iterdir()} == names
+    assert (dest / "config.toml").read_bytes() == original
+
+
+@pytest.mark.parametrize("moment", ["sampling", "publishing"])
+def test_another_run_cannot_share_the_output(tmp_path, monkeypatch, moment):
+    """Refuse a directory that appears during the run, and hold the name while publishing."""
+    from pathlib import Path
+
+    from jimgw.cli import _aligned
+
+    path, raw = template(tmp_path)
+    np.savez(tmp_path / raw["data"]["path"], **band(raw))
+    dest = tmp_path / raw["output"]["dir"]
+    rename = Path.rename
+
+    def sample(*args):
+        if moment == "sampling":
+            dest.mkdir()
+        return None, 0.0, "device", "hit"
+
+    def publish(source, target):
+        with pytest.raises(FileExistsError):
+            dest.mkdir()
+        return rename(source, target)
+
+    monkeypatch.setattr(_aligned, "_sample", sample)
+    monkeypatch.setattr(_aligned, "_write_results", lambda *_: None)
+    monkeypatch.setattr(Path, "rename", publish)
+    result = CliRunner().invoke(app, [str(path)])
+    if moment == "sampling":
+        assert result.exit_code != 0
+        assert not any(dest.iterdir())
+    else:
+        assert result.exit_code == 0, result.output
+        assert (dest / "config.toml").exists()
+
+
 def test_refused_full_batch(tmp_path):
     path, raw = template(tmp_path)
     raw["sampler"]["chunk_size"] = "all"
@@ -317,6 +430,23 @@ def test_band_errors(tmp_path, fault):
     result = CliRunner().invoke(app, [str(path), "--check"])
     assert result.exit_code == 2
     assert "Aligned analysis error" in result.output
+
+
+@pytest.mark.parametrize("key", ["sigma_A", "sigma_phi"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    ("width", "accepted"),
+    [(0.0, False), (1e-8, False), (1e-5, True), (1e3, True), (1e9, False)],
+)
+def test_calibration_width_range(tmp_path, key, dtype, width, accepted):
+    path, raw = template(tmp_path)
+    arrays = band(raw)
+    arrays[f"H1_{key}"] = arrays[f"H1_{key}"].astype(dtype)
+    arrays[f"H1_{key}"][2] = width
+    np.savez(tmp_path / raw["data"]["path"], **arrays)
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == (0 if accepted else 2), result.output
+    assert ("standard deviations must be from" in result.output) is not accepted
 
 
 def test_template_cannot_overwrite(tmp_path):

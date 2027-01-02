@@ -17,14 +17,20 @@ from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
     _coprecessing_modes,
     _twist_modes,
     apply_polarization_rotation,
+    lal_M_sec,
     msa_angles_fail,
 )
 
 from jimgw.core.single_event import mode_binning_native as native
+from jimgw.core.single_event.aligned.likelihood import calibration_curve
 from jimgw.core.single_event.detector import GroundBased2G
 from jimgw.core.single_event.likelihood import (
     HeterodynedTransientLikelihoodFD,
     SingleEventLikelihood,
+)
+from jimgw.core.single_event.mode_calibration import (
+    CalibrationErrors,
+    integrate_calibration,
 )
 from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
 from jimgw.core.single_event.utils import FixedParameters, apply_fixed_parameters
@@ -198,12 +204,18 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             the closest frequency of the data. The first and the last frequency are always edges.
         phase_marginalization: Whether to average over the reference phase.
         n_phases: Number of phases of the average.
-        compiled: Whether to evaluate the likelihood with a compiled CPU kernel. It is generated
-            from the same functions, except that it interpolates the slow parts of the precession
-            angles. Points evaluated together share the choice of the nodes, so a value can
-            change with the rest of its batch, by less than the error of the interpolation. The
-            C++ compiler ``c++`` is needed, building takes about a minute, and the likelihood
-            then has no gradient. The waveform cache does not use the kernel.
+        compiled: Whether to evaluate the likelihood with a compiled kernel, for the CPU or for an
+            NVIDIA GPU. It is generated from the same functions, except that it interpolates the
+            slow parts of the precession angles. On the CPU, points evaluated together share the
+            choice of the nodes, so a value can change with the rest of its batch, by less than
+            the error of the interpolation. The compiler ``c++`` or ``nvcc`` is needed, building
+            takes a minute or two, and the likelihood then has no gradient. The waveform cache
+            does not use the kernel.
+        calibration: Prior of the calibration errors for each detector name, with the node
+            frequencies ``f`` in Hz, evenly spaced in their logarithm, the means ``mu_A`` and
+            ``mu_phi`` and the standard deviations ``sigma_A`` and ``sigma_phi`` of the relative
+            amplitude and the phase in radians. The waveform is multiplied by the calibration.
+            ``evaluate`` uses the mean, and ``evaluate_with_calibration`` averages over the errors.
     """
 
     def __init__(
@@ -220,6 +232,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         phase_marginalization: bool = False,
         n_phases: int = 1024,
         compiled: bool = False,
+        calibration: Optional[Mapping[str, Mapping[str, np.ndarray]]] = None,
     ) -> None:
         if compiled:
             native.check_platform()
@@ -287,6 +300,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         angles = 2 * np.pi * np.arange(n_phases) / n_phases
         self._turns = jnp.exp(1j * np.arange(1, _ORDERS.max() + 1)[:, None] * angles)
         self._sources = tuple(detectors)
+        self._calibration, self._calibration_factors = self._read_calibration(
+            calibration
+        )
+        self._set_clock()
         self._reference = self._choose_reference()
         self._summaries = self._summarize(self._edges)
         self._every_frequency: Optional[Callable[..., Array]] = None
@@ -372,7 +389,37 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         weight = np.zeros(len(self.frequencies))
         place = np.searchsorted(np.asarray(self.frequencies), np.asarray(own))
         weight[place] = 4 * float(self.df) / np.asarray(psd)
-        return weight
+        return weight * np.abs(self._calibration_factors[index]) ** 2
+
+    def _weighted_data(self, index: int) -> np.ndarray:
+        """Return the complex conjugate of the data of a detector times its weight, at the mean calibration."""
+        own, strain, _ = self.detector_data_in_frequency_range(index)
+        data = np.zeros(len(self.frequencies), dtype=complex)
+        place = np.searchsorted(np.asarray(self.frequencies), np.asarray(own))
+        data[place] = np.asarray(strain)
+        return (data / self._calibration_factors[index]).conj() * self._detector_weight(
+            index
+        )
+
+    def _read_calibration(
+        self, calibration: Optional[Mapping[str, Mapping[str, np.ndarray]]]
+    ) -> tuple[Optional[tuple[CalibrationErrors, ...]], list[np.ndarray]]:
+        """Return the prior of the calibration errors and the factor of the mean calibration."""
+        names = [detector.name for detector in self._sources]
+        if calibration is None:
+            return None, [np.ones(len(self.frequencies), dtype=complex) for _ in names]
+        if set(calibration) != set(names):
+            raise ValueError(
+                f"'calibration' must name exactly the detectors {names}, got {sorted(calibration)}."
+            )
+        errors, factors = [], []
+        for name in names:
+            given = calibration[name]
+            basis, factor = calibration_curve(np.asarray(self.frequencies), given)
+            widths = (jnp.asarray(given[key]) for key in ("sigma_A", "sigma_phi"))
+            errors.append(CalibrationErrors(jnp.asarray(basis), *widths))
+            factors.append(factor)
+        return tuple(errors), factors
 
     def _choose_reference(self) -> ModeWaveform:
         """Return the waveform of the reference, with a reference for each mode that does not vanish."""
@@ -463,12 +510,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         )[owner]
         summaries = []
         for i, detector in enumerate(self._sources):
-            own, strain, _ = (
-                np.asarray(x) for x in self.detector_data_in_frequency_range(i)
-            )
-            place, weight = np.searchsorted(frequencies, own), self._detector_weight(i)
-            weighted = np.zeros(len(frequencies), dtype=complex)
-            weighted[place] = strain.conj() * weight[place]
+            weight, weighted = self._detector_weight(i), self._weighted_data(i)
             sky = {"p": reference.plus, "c": reference.cross}
             twist = np.asarray(detector.fd_response(self.frequencies, sky, params))
             gmst = cached_greenwich_mean_sidereal_time(detector.data.trigger_time)
@@ -504,7 +546,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         """Return the compiled version of the likelihood."""
 
         def named(point: Float[Array, " n_parameters"]) -> dict[str, FloatLike]:
-            # The fixed parameters are already applied to the point.
+            # The fixed parameters and the time of the event are already applied to the point.
             params: dict[str, FloatLike] = dict(zip(_PARAMETERS, point, strict=True))
             if self.phase_marginalization:
                 params["phase_c"] = 0.0
@@ -523,12 +565,51 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             waveform = self._mode_waveform(frequencies, params, angles)
             sky = {"p": waveform.plus, "c": waveform.cross}
             values = [
-                waveform.modes * detector.fd_response(frequencies, sky, params)
-                for detector in self.detectors
+                waveform.modes * x
+                for x in self._earth_frame_responses(frequencies, sky, params)
             ]
             return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
 
-        name = native.build(strain, binary, len(_PARAMETERS), self._f_ref)
+        def response(
+            point: Float[Array, " n_parameters"],
+            frequency: FloatScalar,
+            angles: Callable,
+        ) -> tuple[Array, ...]:
+            # Without _mode_waveform, because tracing the modes takes long.
+            params, frequencies = named(point), frequency[None]
+            masses_and_spins = self._binary(params)
+            plus, cross, angle = _twist_modes(
+                frequencies * lal_M_sec(*masses_and_spins[:2]),
+                *masses_and_spins,
+                params["phase_c"],
+                params["iota"],
+                self._f_ref,
+                jnp.ones((len(MODES), 1), dtype=complex),
+                angles,
+            )
+            plus, cross = apply_polarization_rotation(angle, plus, cross)
+            sky = {"p": plus.T, "c": cross.T}
+            values = self._earth_frame_responses(frequencies, sky, params)
+            return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
+
+        def modes(
+            point: Float[Array, " n_parameters"], frequency: FloatScalar
+        ) -> tuple[Array, ...]:
+            params = named(point)
+            values = _coprecessing_modes(
+                *self._binary(params), params["d_L"], frequency[None], self._f_ref
+            )[1].ravel()
+            return (jnp.stack([values.real, values.imag], axis=1).ravel(),)
+
+        name = native.build(
+            strain,
+            response,
+            modes,
+            binary,
+            len(_PARAMETERS),
+            self._f_ref,
+            self._kernel_identity(),
+        )
         self._kernel_name = name
         tables = self._kernel_tables(self.freq_grid, self._summaries)
 
@@ -537,9 +618,56 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
 
         return evaluate
 
-    @staticmethod
-    def _point(params: Mapping[str, FloatLike]) -> Float[Array, " n_parameters"]:
-        """Return the parameters in the order of the kernel."""
+    def _set_clock(self) -> None:
+        """Keep the angle of the Earth at the trigger time, and the trigger time after each start of the data."""
+        data = self._sources[0].data
+        gmst = cached_greenwich_mean_sidereal_time(data.trigger_time)
+        clock = [jnp.mod(gmst, 2 * jnp.pi), data.trigger_time - data.start_time]
+        # JAX writes constants of up to 1024 bytes into its programs, and passes larger ones as
+        # inputs. The zeros make the array large enough, so the programs also serve other events.
+        self._clock = jnp.zeros(256).at[:2].set(jnp.array(clock))
+        self._earlier = tuple(
+            float(data.start_time - x.data.start_time) for x in self._sources
+        )
+
+    def _kernel_identity(self) -> Optional[tuple[object, ...]]:
+        """Return all that the generated code depends on besides the code of Jim and ripple.
+
+        It is None for a detector of a class outside Jim, whose response may depend on more.
+        """
+        detectors = []
+        for detector, earlier in zip(self._sources, self._earlier, strict=True):
+            if not type(detector).__module__.startswith("jimgw."):
+                return None
+            geometry = [
+                np.asarray(x, float).tobytes().hex()
+                for x in (detector.tensor, detector.vertex)
+            ]
+            names = "".join(x.name for x in detector.polarization_mode)
+            detectors.append((*geometry, names, earlier))
+        return (*detectors, self._f_ref, self.phase_marginalization)
+
+    def _in_earth_frame(self, params: Mapping[str, FloatLike]) -> dict[str, FloatLike]:
+        """Count ``ra`` from Greenwich and ``t_c`` from the start of the data of the first detector."""
+        ra, t_c = params["ra"] - self._clock[0], params["t_c"] + self._clock[1]
+        return {**params, "ra": ra, "t_c": t_c}
+
+    def _earth_frame_responses(
+        self,
+        frequencies: Float[Array, " n_freq"],
+        sky: dict[str, Array],
+        params: Mapping[str, FloatLike],
+    ) -> list[Array]:
+        """Return the response of each detector to parameters from ``_in_earth_frame``."""
+        place = (params["ra"], params["dec"], params["psi"])
+        return [
+            x.earth_frame_response(frequencies, sky, *place, params["t_c"] + earlier)
+            for x, earlier in zip(self._sources, self._earlier, strict=True)
+        ]
+
+    def _point(self, params: Mapping[str, FloatLike]) -> Float[Array, " n_parameters"]:
+        """Return the parameters in the order of the kernel, in the frame of the Earth."""
+        params = self._in_earth_frame(params)
         return jnp.stack([jnp.asarray(params[k], float) for k in _PARAMETERS])
 
     def _kernel_tables(
@@ -651,6 +779,69 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
                 self._every_frequency = lambda points: over(points, *tables)
         return np.asarray(self._every_frequency(dict(samples)))
 
+    def evaluate_with_calibration(self, params: Mapping[str, FloatLike]) -> FloatScalar:
+        """Evaluate the likelihood on every frequency, averaged over the calibration errors.
+
+        The other methods use the mean calibration.
+
+        Args:
+            params: Parameters as for ``evaluate``.
+
+        Returns:
+            FloatScalar: The log likelihood with the calibration errors integrated out.
+
+        Raises:
+            ValueError: If the likelihood was built without ``calibration``.
+        """
+        if self._calibration is None:
+            raise ValueError("The likelihood was built without 'calibration'.")
+        prepared = self._prepare_parameters(params)
+        waveform = self._mode_waveform(self.frequencies, prepared)
+        sky = {"p": waveform.plus, "c": waveform.cross}
+        responses = self._earth_frame_responses(
+            self.frequencies, sky, self._in_earth_frame(prepared)
+        )
+        groups = (
+            jnp.zeros((len(self._turns), len(MODES)))
+            .at[_ORDERS - 1, np.arange(len(MODES))]
+            .set(1.0)
+        )
+        strains = [groups @ (waveform.modes * response) for response in responses]
+        turns = (
+            self._turns
+            if self.phase_marginalization
+            else jnp.ones_like(self._turns[:, :1])
+        )
+        # The sums over the data must be numbers, also if this function is being traced.
+        with jax.ensure_compile_time_eval():
+            sources = range(len(self._sources))
+            data = [jnp.asarray(self._weighted_data(i)) for i in sources]
+            weights = [jnp.asarray(self._detector_weight(i)) for i in sources]
+        value = integrate_calibration(strains, data, weights, self._calibration, turns)
+        refused = msa_angles_fail(*self._binary(prepared), self._f_ref)
+        return jnp.where(refused, -jnp.inf, value)
+
+    def evaluate_samples_with_calibration(
+        self, samples: Mapping[str, Array]
+    ) -> np.ndarray:
+        """Evaluate many points with the calibration errors integrated out.
+
+        Args:
+            samples: Parameters as for ``evaluate``, each an array with one value for each point.
+
+        Returns:
+            np.ndarray: The log likelihood of each point.
+        """
+        one = self.evaluate_with_calibration
+        # Several points at a time keep a GPU busy.
+        over = jax.jit(lambda points: jax.lax.map(one, points, batch_size=16))
+        return np.asarray(over(dict(samples)))
+
+    @property
+    def has_calibration_errors(self) -> bool:
+        """Whether ``evaluate_with_calibration`` can be used."""
+        return self._calibration is not None
+
     def _generate_waveform(self, params: Mapping[str, FloatLike]) -> ModeWaveform:
         """Return the waveform at the bin edges, at a distance of 1 Mpc."""
         return self._mode_waveform(self.freq_grid, {**params, "d_L": 1.0})
@@ -673,8 +864,11 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         matches = jnp.zeros(len(MODES), dtype=complex)
         products = jnp.zeros(len(_FIRST), dtype=complex)
         sky = {"p": waveform.plus, "c": waveform.cross}
-        for detector, summary in zip(self.detectors, summaries, strict=True):
-            strain = waveform.modes * detector.fd_response(edges, sky, params)
+        responses = self._earth_frame_responses(
+            edges, sky, self._in_earth_frame(params)
+        )
+        for response, summary in zip(responses, summaries, strict=True):
+            strain = waveform.modes * response
             ratio = strain / summary.reference
             # The ratio is a straight line over each bin.
             left, slope = ratio[:, :-1], jnp.diff(ratio, axis=1)

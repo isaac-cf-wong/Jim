@@ -11,6 +11,15 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 
+for _module in ("aligned", "native"):
+    pytest.importorskip(
+        f"ripplegw.waveforms.cbc.{_module}",
+        reason="Install ripple with aligned waveform support to test the fast sampler.",
+        exc_type=ModuleNotFoundError,
+    )
+
+from ripplegw.waveforms.cbc import native as ripple_native
+
 from jimgw.core.single_event import fused
 from jimgw.core.single_event.aligned import (
     binning,
@@ -19,12 +28,6 @@ from jimgw.core.single_event.aligned import (
     native,
     proposals,
     staged,
-)
-
-ripple_native = pytest.importorskip(
-    "ripplegw.waveforms.cbc.native",
-    reason="Install ripple with native aligned waveforms to test the fast sampler.",
-    exc_type=ModuleNotFoundError,
 )
 
 BACKEND = "cuda" if jax.default_backend() == "gpu" else "cpu"
@@ -162,16 +165,14 @@ def test_exact_likelihood_matches_jax(fast_lib, tidal):
     settings, f, data, psd, truth = _detector_band(tidal=tidal)
     model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
     exact_target = native.register_exact(fast_lib, BACKEND)
-    exact_fn = native.exact_likelihood(model, exact_target, phase_fallback=True)
+    exact_fn = native.exact_likelihood(model, exact_target)
 
     rng = np.random.default_rng(42 + int(tidal))
     lo, hi = model.bounds.T
     pts = np.vstack([truth, lo + (hi - lo) * rng.uniform(0.15, 0.85, size=(7, 10))])
 
     native_scores = np.asarray(exact_fn(pts))
-    jax_scores = np.array(
-        [float(model.calibration(model.point(x)).phase_fallback()) for x in pts]
-    )
+    jax_scores = np.array([float(model.calibration(model.point(x)).value) for x in pts])
     assert np.all(np.isfinite(native_scores))
     max_diff = float(np.max(np.abs(native_scores - jax_scores)))
     assert max_diff < 1e-8, (
@@ -212,23 +213,17 @@ def test_exact_reuses_program_across_events(fast_lib):
             changed(bad)
 
 
-def test_exact_strict_invalid_shift(fast_lib):
-    """Distinguish a failed strict expansion from explicit phase fallback."""
+def test_exact_large_shift(fast_lib):
+    """Score a template whose best calibration errors are many prior widths."""
     settings, f, data, psd, truth = _detector_band(tidal=True)
     model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
     target = native.register_exact(fast_lib, BACKEND)
     truth[4], truth[7] = 20.1, 0.05
-    assert np.isnan(model.log_likelihood(truth))
-    strict = native.exact_likelihood(model, target)
-    assert np.isnan(strict(truth[None, :])[0])
-    fallback = native.exact_likelihood(model, target, phase_fallback=True)
-    expected = model.calibration(model.point(truth)).phase_fallback()
-    assert np.isfinite(expected)
-    with jax.no_tracing():
-        np.testing.assert_allclose(
-            fallback(truth[None, :]), expected, rtol=0, atol=1e-8
-        )
-        assert np.isnan(np.asarray(strict(truth[None, :]))[0])
+    expected = model.calibration(model.point(truth))
+    assert expected.peak > 3.0 and np.isfinite(expected.value)
+    assert model.log_likelihood(truth) == expected.value
+    score = native.exact_likelihood(model, target)(truth[None, :])
+    np.testing.assert_allclose(score, expected.value, rtol=0, atol=1e-8)
     model.settings["waveform"] = "IMRPhenomD"
     with pytest.raises(ValueError, match="waveform"):
         native.exact_likelihood(model, target)
@@ -254,7 +249,6 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     _edges, score_fn = binning.pilot_tables(
         model,
         fid,
-        phase_fallback=True,
         bin_kernel=bin_target,
         density_kernels=density_targets,
         walk_tables=walk_tables,
@@ -482,6 +476,47 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
         native.prepare_walk(walk_target, 4, chart, bounds, grid, fast_meta=meta)
 
 
+@pytest.mark.parametrize("wide", ["sigma_A", "sigma_phi"])
+def test_fast_walk_with_one_narrow_width(fast_lib, wide):
+    """Keep the wide calibration term when the widths of the other are close to zero."""
+    settings, f, data, psd, truth = _detector_band()
+    for cal in settings["calibration"].values():
+        cal["sigma_A"] = np.full(10, 1e-5)
+        cal["sigma_phi"] = np.full(10, 1e-5)
+        cal[wide] = np.full(10, 0.1)
+    psd = {name: noise / 30 for name, noise in psd.items()}
+    wf = ripple_native.register(fast_lib, BACKEND)
+    density = native.register(fast_lib, BACKEND)
+    model = likelihood.from_band(
+        settings, f, data, psd, waveform_kernel=wf, fixed_geometry=True
+    )
+    fid = staged.point_fiducial(model, truth)
+    chart, bounds = proposals.sampling_chart(model, fid.intrinsic["M_c"])
+    chart, bounds = coordinates.detector_chart(chart, bounds)
+    grid, meta = binning.fast_pilot(model, fid, wf)
+    walk = native.prepare_walk(
+        native.register_walk(fast_lib, BACKEND, stage=False),
+        4,
+        chart,
+        bounds,
+        grid,
+        banded=True,
+        fast_meta=meta,
+    )
+    lo, hi = np.asarray(bounds, dtype=float).T
+    u = (np.asarray(chart.forward(jax.numpy.asarray(truth))) - lo) / (hi - lo)
+    u = u[None].astype(np.float32)
+    x, log_prior, _ = native.transform(chart, density, with_beams=True)(
+        lo + (hi - lo) * u[0].astype(float)
+    )
+    exact = model.calibration(model.point(x))
+    offset = float(log_prior) + float(np.log(hi - lo).sum())
+    score = float(np.asarray(walk.initial_scores(u))[0]) - offset
+    assert bool(exact.valid)
+    assert abs(float(exact.correction)) > 1.0
+    assert abs(score - float(exact.value)) < 0.1 * abs(float(exact.correction))
+
+
 @pytest.mark.parametrize("edges", [64, 566, 1024])
 def test_three_site_tables(edges):
     """Cover both compact and windowed grids, including the third arrival."""
@@ -653,12 +688,11 @@ def test_fast_three_site_prior():
     b = native._fast_pack(tables[0], summaries[0], settings)
     for new, old in zip(a, b, strict=True):
         np.testing.assert_array_equal(new, old)
-    for sigmas in (
-        band.sigmas[:-1],
-        band.sigmas.at[20].set(0),
-        band.sigmas.at[-1].set(np.nan),
-    ):
-        with pytest.raises(ValueError, match="ten-node"):
+    with pytest.raises(ValueError, match="ten-node"):
+        local_spline.fast_prior(band._replace(sigmas=band.sigmas[:-1]))
+    for width in (0, np.nan):
+        with pytest.raises(ValueError, match="standard deviations from"):
+            sigmas = band.sigmas.at[20].set(width)
             local_spline.fast_prior(band._replace(sigmas=sigmas))
     with pytest.raises(ValueError, match="ten-node"):
         local_spline.fast_prior(

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,13 +22,19 @@ from jimgw.cli._calibration import (
     read_envelope,
 )
 from jimgw.cli._config import FileDataConfig, GWOSCDataConfig, LightningSamplerType
+from jimgw.core.single_event.aligned.limits import (
+    WIDTH_RANGE,
+    check_schedule,
+    has_single_precision_interior,
+    widths_in_range,
+)
 from jimgw.core.single_event.detector import native_detector_names
 
 logger = logging.getLogger(__name__)
 
 
 # The native walk needs positive calibration widths. This one has no visible effect.
-_IDENTITY_WIDTH = 1e-5
+_IDENTITY_WIDTH = WIDTH_RANGE[0]
 
 
 class _Section(BaseModel):
@@ -200,7 +207,7 @@ class _Output(_Section):
 class AlignedConfig(_Section):
     """TOML settings for one aligned-spin analysis."""
 
-    seed: int = Field(strict=True, ge=0, lt=2**32 - 2000)
+    seed: int = Field(strict=True, ge=0, lt=2**32 - 2001)
     data: Annotated[_Band | _OpenData | _FileData, Field(discriminator="type")]
     waveform: _Waveform
     prior: _Prior
@@ -254,6 +261,29 @@ class AlignedConfig(_Section):
                 raise ValueError(
                     "sampler.chunk_size must divide delete and 4 * live in both stages"
                 )
+        lives = (self.sampler.pilot.live, self.sampler.final.live)
+        if options.shared_initial_shape and (
+            max(lives) > 65536 or max(lives) > 2 * min(lives)
+        ):
+            raise ValueError(
+                "sampler.options.shared_initial_shape requires at most 65536 live points "
+                "and stages whose live points differ by at most a factor of two"
+            )
+        if options.final_edge_fit:
+            final = self.sampler.final
+            check_schedule(
+                final.live,
+                final.delete,
+                final.steps,
+                self.sampler.max_iter,
+                cuda=self.sampler.backend == "cuda",
+            )
+            if self.sampler.backend == "cuda":
+                for key, (low, high) in (("M_c", p.M_c), ("d_L", p.d_L)):
+                    if not has_single_precision_interior(low, high):
+                        raise ValueError(
+                            f"prior.{key} is too narrow for final_edge_fit on cuda"
+                        )
         if isinstance(self.data, _OpenData | _FileData):
             if self.data.f_min >= self.data.f_max:
                 raise ValueError("Require data.f_min < data.f_max")
@@ -400,6 +430,11 @@ def prepare(cfg: AlignedConfig, base: Path):
             raise ValueError(
                 f"{d} calibration arrays must each have ten floating-point entries"
             )
+        if not all(widths_in_range(cal[d][key]) for key in ("sigma_A", "sigma_phi")):
+            low, high = WIDTH_RANGE
+            raise ValueError(
+                f"{d} calibration standard deviations must be from {low:g} to {high:g}"
+            )
         calibration_curve(f, cal[d])
     p = cfg.prior
     settings = {
@@ -537,7 +572,6 @@ def _write_results(
             "correction_s": result.correction_seconds,
             "analysis_including_correction_s": result.total_seconds,
         },
-        "invalid_calibration": "phase-only",
     }
     payload = json.dumps(summary, indent=2, allow_nan=False)
     np.savez(out / "posterior.npz", **asdict(correction), parameters=np.array(names))
@@ -550,8 +584,18 @@ def _write_results(
     )
 
 
-def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
-    """Check local data or run the fast sampler and save corrected draws."""
+def run_aligned(cfg: AlignedConfig, config: Path, text: bytes, *, check: bool) -> str:
+    """Check local data or run the fast sampler and save corrected draws.
+
+    Args:
+        cfg: Validated settings.
+        config: Path of the configuration file, which relative paths refer to.
+        text: Content of the configuration file from which cfg was read.
+        check: Whether to stop after the input checks.
+
+    Returns:
+        A message for the user.
+    """
     base = config.absolute().parent
     dest = base / cfg.output.dir
     if dest.exists() or dest.is_symlink():
@@ -582,10 +626,20 @@ def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
         folder = Path(tmp)
         output = folder / "results"
         output.mkdir()
-        (output / "config.toml").write_bytes(config.read_bytes())
+        (output / "config.toml").write_bytes(text)
         result, build, device, cache_status = _sample(cfg, band, folder)
         _write_results(output, cfg, band, result, build, device, cache_status)
-        dest.mkdir()
-        for file in output.iterdir():
-            file.rename(dest / file.name)
+        try:
+            # Claim the name first, because a rename replaces an empty directory.
+            dest.mkdir()
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Output directory appeared during the run: {dest}"
+            ) from exc
+        try:
+            output.rename(dest)
+        except OSError:
+            with suppress(OSError):
+                dest.rmdir()
+            raise
     return f"Saved summary.json, posterior.npz and config.toml in {dest}"

@@ -113,6 +113,8 @@ def test_envelope_matches_bilby(tmp_path, correction):
     envelope(tmp_path / "e.txt")
     prior = read_envelope(tmp_path / "e.txt", 20, 896, correction, min_width=1e-5)
     np.testing.assert_allclose(prior["f"], np.geomspace(20, 896, 10), rtol=1e-14)
+    # Bilby gives the width of the total amplitude, not of the part after the mean.
+    prior["sigma_A"] = prior["sigma_A"] * (1 + prior["mu_A"])
     for key, value in BILBY[correction].items():
         np.testing.assert_allclose(prior[key][[0, 4, 9]], value, rtol=1e-8)
 
@@ -135,7 +137,20 @@ def test_zero_width_gets_the_floor(tmp_path):
     np.testing.assert_array_equal(prior["sigma_phi"], 1e-5)
 
 
-@pytest.mark.parametrize("fault", ["columns", "order", "amplitude", "nan"])
+@pytest.mark.parametrize("quantity", ["amplitude", "phase"])
+def test_negative_interpolated_width(tmp_path, quantity):
+    """All widths in the file are positive, but the cubic between them is not."""
+    width = np.array([0.3, 0.001, 0.001, 0.001, 0.3, 0.3])
+    table = np.column_stack([np.geomspace(20, 896, 6), np.tile([1.0, 0] * 3, (6, 1))])
+    first = 3 if quantity == "amplitude" else 4
+    table[:, first] -= width
+    table[:, first + 2] += width
+    np.savetxt(tmp_path / "e.txt", table)
+    with pytest.raises(ValueError, match="negative interpolated width"):
+        read_envelope(tmp_path / "e.txt", 20, 896, "template", min_width=1e-5)
+
+
+@pytest.mark.parametrize("fault", ["columns", "order", "amplitude", "nan", "overshoot"])
 def test_bad_envelope(tmp_path, fault):
     path = tmp_path / "e.txt"
     envelope(path)
@@ -146,11 +161,19 @@ def test_bad_envelope(tmp_path, fault):
         table = table[::-1]
     elif fault == "amplitude":
         table[3, 3] = 0
+    elif fault == "overshoot":
+        # The amplitudes are positive, but the cubic between them is not.
+        table = np.ones((4, 7))
+        table[:, 0] = np.geomspace(20, 896, 4)
+        table[1:3, 1] = 0.01
+        table[:, 3], table[:, 5] = 0.005, 2
+        table[:, [2, 4, 6]] = 0
     else:
         table[3, 2] = np.nan
     np.savetxt(path, table)
+    correction = "template" if fault == "overshoot" else "data"
     with pytest.raises(ValueError, match="Calibration envelope"):
-        read_envelope(path, 20, 896, "data", min_width=1e-5)
+        read_envelope(path, 20, 896, correction, min_width=1e-5)
 
 
 @pytest.mark.parametrize(
