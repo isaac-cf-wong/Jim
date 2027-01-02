@@ -140,8 +140,12 @@ def _panels(f: np.ndarray) -> np.ndarray:
     checks = middle[:, None] + 0.5 * width * (np.arange(_CHECKS) - 1)
 
     def weights(x: np.ndarray, at: np.ndarray) -> np.ndarray:
-        found = signs / (x[..., None] - at)
-        return found * at**3 / (found.sum(axis=-1) * x**3)[..., None]
+        distance = x[..., None] - at
+        on_node = distance == 0
+        found = signs / np.where(on_node, 1, distance)
+        found = found * at**3 / (found.sum(axis=-1) * x**3)[..., None]
+        # A frequency on a node takes the value of this node.
+        return np.where(on_node.any(axis=-1, keepdims=True), on_node, found)
 
     low = (first + np.arange(_PANELS) * width) ** 3
     at_checks = weights(checks, nodes[:, None]).reshape(_PANELS, -1)

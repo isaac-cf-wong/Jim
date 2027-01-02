@@ -561,3 +561,18 @@ def test_panels_of_the_cuda_kernel_interpolate_a_smooth_function():
     found = np.sum(modes[..., 1:] * chosen, axis=-1)
     expected = smooth(2 * f[:, None] / np.arange(1, 5))
     np.testing.assert_allclose(found, expected, rtol=1e-6, atol=0.0)
+
+
+def test_panels_of_the_cuda_kernel_with_frequencies_on_the_nodes():
+    """A frequency on a node takes the value of this node, and its neighbours stay close to it."""
+    nodes = mode_binning_native._panels(np.array([20.0, 1024.0]))[: 20 * 28]
+    nodes = nodes.reshape(20, 28)[:, 1:7].ravel()
+    nodes = nodes[(nodes > 21) & (nodes < 1023)]
+    # The cube root of one of these neighbours is the node itself.
+    steps = 1 + np.finfo(float).eps * np.arange(-4, 5)
+    f = np.sort(np.r_[20.0, 1024.0, (nodes[:, None] * steps).ravel()])
+    table = mode_binning_native._panels(f)
+    assert np.isfinite(table).all()
+    weights = table[20 * 28 :].reshape(len(f), 4, 7)[1:-1, 1, 1:]
+    np.testing.assert_allclose(weights.max(axis=-1), 1, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(weights.sum(axis=-1), 1, rtol=1e-12, atol=0.0)
