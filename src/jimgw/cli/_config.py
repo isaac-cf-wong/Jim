@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from jimgw.cli._calibration import CalibrationCorrection
 from jimgw.cli._utils import (
     CARTESIAN_SPIN_PARAMS,
     DETECTOR_SKY_PARAMS,
@@ -95,7 +96,33 @@ class _DataBase(BaseModel):
         return self
 
 
-class GWOSCDataConfig(_DataBase):
+class _CalibratedDataBase(_DataBase):
+    """Calibration envelopes, shared by the data types for real events.
+
+    ``calibration_files`` maps every detector to a text file with the seven columns of the
+    LIGO-Virgo-KAGRA envelopes. ``calibration_correction`` is ``"data"`` if they correct the
+    data and ``"template"`` if they correct the waveform.
+    """
+
+    calibration_files: Optional[dict[str, Path]] = None
+    calibration_correction: Optional[CalibrationCorrection] = None
+
+    @model_validator(mode="after")
+    def _check_calibration(self) -> "_CalibratedDataBase":
+        if (self.calibration_files is None) != (self.calibration_correction is None):
+            raise ValueError(
+                "Set data.calibration_files and data.calibration_correction together"
+            )
+        if self.calibration_files is not None and set(self.calibration_files) != set(
+            self.channel_names
+        ):
+            raise ValueError(
+                f"data.calibration_files must name exactly the detectors {self.channel_names}"
+            )
+        return self
+
+
+class GWOSCDataConfig(_CalibratedDataBase):
     """Fetch strain and PSD from GWOSC."""
 
     type: Literal["gwosc"] = "gwosc"
@@ -196,7 +223,7 @@ class InjectionDataConfig(_PSDSourceBase):
         return self
 
 
-class FileDataConfig(_PSDSourceBase):
+class FileDataConfig(_PSDSourceBase, _CalibratedDataBase):
     """Load pre-saved strain and PSD from local files (useful for CI/offline use).
 
     Supported strain formats: ``.npz``, ``.gwf`` / ``.gwf.gz``, ``.hdf5`` / ``.h5``,
@@ -917,6 +944,8 @@ class PipelineConfig(BaseModel):
     def _validate_mode_binning(self) -> "PipelineConfig":
         mode_binning = self.likelihood.mode_binning
         if mode_binning is None:
+            if getattr(self.data, "calibration_files", None) is not None:
+                raise ValueError("data.calibration_files needs likelihood.mode_binning")
             return self
         if self.waveform.approximant != "IMRPhenomXPHM":
             raise ValueError(

@@ -4,9 +4,54 @@ import warnings
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from jimgw.samplers.blackjax.utils import remove_checkpoint_and_jax_cache
 from jimgw.samplers.config import BlackJAXSMCConfig
+
+
+@pytest.fixture(autouse=True)
+def allow_cache(monkeypatch):
+    """The other tests run without a cache."""
+    monkeypatch.delenv("JIM_JAX_CACHE_DIR")
+    yield
+    jax.config.update("jax_compilation_cache_dir", None)
+
+
+@pytest.mark.parametrize("choice", ["off", "chosen", "run/jax_cache"])
+def test_a_checkpoint_keeps_the_choice_of_the_user(tmp_path, monkeypatch, choice):
+    chosen = None if choice == "off" else str(tmp_path / choice)
+    if chosen is None:
+        monkeypatch.setenv("JIM_JAX_CACHE_DIR", "off")
+    jax.config.update("jax_compilation_cache_dir", chosen)
+    config = BlackJAXSMCConfig(checkpoint_dir=tmp_path / "run")
+    config.configure_jax_cache()
+    assert jax.config.jax_compilation_cache_dir == chosen
+    assert not (tmp_path / "run" / "jax_cache").exists()
+    if chosen is not None:
+        (tmp_path / choice).mkdir(parents=True)
+    remove_checkpoint_and_jax_cache(config, None)
+    assert jax.config.jax_compilation_cache_dir == chosen
+    assert chosen is None or (tmp_path / choice).is_dir()
+
+
+def test_the_cache_of_a_checkpoint_is_private(tmp_path):
+    config = BlackJAXSMCConfig(checkpoint_dir=tmp_path / "run")
+    config.configure_jax_cache()
+    assert (tmp_path / "run" / "jax_cache").stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("fault", ["open", "link"])
+def test_a_checkpoint_refuses_a_cache_that_others_can_change(tmp_path, fault):
+    config = BlackJAXSMCConfig(checkpoint_dir=tmp_path)
+    if fault == "open":
+        (tmp_path / "jax_cache").mkdir()
+        (tmp_path / "jax_cache").chmod(0o755)
+    else:
+        (tmp_path / "elsewhere").mkdir(mode=0o700)
+        (tmp_path / "jax_cache").symlink_to(tmp_path / "elsewhere")
+    config.configure_jax_cache()
+    assert jax.config.jax_compilation_cache_dir is None
 
 
 def test_sequential_runs_use_their_own_compilation_caches(tmp_path):

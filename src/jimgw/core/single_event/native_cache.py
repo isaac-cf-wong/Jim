@@ -8,11 +8,16 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import jax
+import ripplegw
+
+import jimgw
 
 logger = logging.getLogger(__name__)
 
@@ -25,24 +30,42 @@ _CACHE_ERRORS = (
 )
 
 
-def _root():
-    location = os.environ.get("JIM_NATIVE_CACHE_DIR")
+def private_directory(variable: str, name: str) -> Path:
+    """Return a cache directory that only this user can use, and create it if needed.
+
+    Args:
+        variable: The environment variable with the absolute path of the directory.
+        name: The name of the directory in the cache directory of Jim, without this variable.
+
+    Returns:
+        Path: The directory.
+    """
+    location = os.environ.get(variable)
     if location:
         root = Path(location).expanduser()
     else:
         base = os.environ.get("XDG_CACHE_HOME")
-        root = (Path(base) if base else Path.home() / ".cache") / "jimgw" / "native"
+        root = (Path(base) if base else Path.home() / ".cache") / "jimgw" / name
     if not root.is_absolute():
-        raise ValueError("Expected an absolute native cache path")
+        raise ValueError(f"{variable} must be an absolute path")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = root.lstat()
+    check_private(root)
+    return root
+
+
+def check_private(directory: Path) -> None:
+    """Raise an error unless this user owns the directory and no one else can use it.
+
+    Args:
+        directory: The directory.
+    """
+    info = directory.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.geteuid()
         or info.st_mode & 0o077
     ):
-        raise ValueError("Native cache must be a private directory owned by this user")
-    return root
+        raise ValueError("The cache must be a private directory owned by this user")
 
 
 def _probe(*args):
@@ -140,6 +163,51 @@ def _publish(entry, data):
         os.replace(path, entry)
 
 
+def _packages() -> str:
+    """Return a digest of the code of Jim and ripple, which generates the code of the kernels."""
+    found = hashlib.sha256()
+    for package in (jimgw, ripplegw):
+        root = Path(package.__path__[0])
+        for path in sorted(root.rglob("*")):
+            if path.suffix in (".py", ".h", ".txt"):
+                found.update(f"{package.__name__}/{path.relative_to(root)}\0".encode())
+                found.update(hashlib.sha256(path.read_bytes()).digest())
+    return found.hexdigest()
+
+
+def generated_code(identity: tuple[object, ...], generate: Callable[[], str]) -> str:
+    """Return generated code from the native cache, or generate it and keep it there.
+
+    Args:
+        identity: All that the code depends on besides the versions of the packages. Two equal
+            identities must give the same code.
+        generate: Function that returns the code.
+
+    Returns:
+        str: The code.
+    """
+    if os.name != "posix" or os.getenv("JIM_NATIVE_CACHE_DIR") == "off":
+        return generate()
+    try:
+        versions = [version(name) for name in ("jax", "jaxlib", "numpy")]
+        key = repr(("generated-v1", sys.version, versions, _packages(), identity))
+        name = hashlib.sha256(key.encode()).hexdigest() + ".src"
+        entry = private_directory("JIM_NATIVE_CACHE_DIR", "native") / name
+        data = _read(entry)
+    except _CACHE_ERRORS as exc:
+        logger.warning("Native cache unavailable (%s). Generating the code.", exc)
+        return generate()
+    if data is not None:
+        logger.info("Using the generated code of an earlier run")
+        return data.decode()
+    code = generate()
+    try:
+        _publish(entry, code.encode())
+    except _CACHE_ERRORS as exc:
+        logger.warning("Could not keep the generated code: %s", exc)
+    return code
+
+
 class NativeCache:
     """Track whether one native build was reused, compiled or bypassed."""
 
@@ -153,7 +221,7 @@ class NativeCache:
         self.status = "disabled"
         if os.name == "posix" and os.getenv("JIM_NATIVE_CACHE_DIR") != "off":
             try:
-                root = _root()
+                root = private_directory("JIM_NATIVE_CACHE_DIR", "native")
                 key = _key(flags, source, include)
                 path = root / (key + ".bin")
                 data = _read(path)

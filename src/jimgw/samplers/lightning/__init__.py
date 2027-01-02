@@ -115,6 +115,7 @@ class LightningSampler(Sampler):
             rng=rng,
             paired=True,
             whole_stage=False,
+            dlogz=cfg.dlogz,
         )
         weights = self._posterior.weights
         cdf = np.cumsum(weights)

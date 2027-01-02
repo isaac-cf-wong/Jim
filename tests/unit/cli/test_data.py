@@ -28,6 +28,7 @@ from jimgw.core.single_event.detector import (
     default_asd_files,
     get_detector_preset,
 )
+from jimgw.core.single_event.helpers import to_likelihood_space
 from tests.utils import sliced_fd_data, sliced_frequencies, sliced_psd
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
@@ -403,3 +404,34 @@ def test_empty_detector_preset(monkeypatch):
     with pytest.raises(ValueError, match="at least one channel"):
         monkeypatch.setitem(DETECTOR_PRESETS, "Empty", DetectorPreset(list, ()))
         build_detectors(_injection_cfg(("Empty",)))
+
+
+def test_injection_compiles_the_waveform_once_and_keeps_its_values(monkeypatch):
+    """All detectors use one compiled waveform, with the signal of the waveform itself."""
+    waveform = build_waveform(WaveformConfig(approximant="IMRPhenomD", f_ref=20.0))
+    call, runs = type(waveform).__call__, []
+
+    def counted(self, frequency, params):
+        runs.append(frequency)
+        return call(self, frequency, params)
+
+    cfg = _injection_cfg(["H1", "L1"])
+    monkeypatch.setattr(type(waveform), "__call__", counted)
+    found = build_data(cfg, F_MIN, F_MAX, waveform=waveform)
+    assert len(runs) == 1
+    monkeypatch.undo()
+    for ifo, expected in zip(found, build_detectors(cfg), strict=True):
+        expected.load_and_set_psd()
+        expected.set_zero_noise(
+            duration=cfg.duration,
+            sampling_frequency=cfg.sampling_frequency,
+            trigger_time=cfg.trigger_time,
+            f_min=F_MIN,
+            f_max=F_MAX,
+        )
+        parameters = to_likelihood_space(cfg.injection_parameters, [expected], waveform)
+        expected.inject_signal(waveform, parameters)
+        want = sliced_fd_data(expected)
+        np.testing.assert_allclose(
+            sliced_fd_data(ifo), want, rtol=0.0, atol=1e-9 * np.abs(want).max()
+        )

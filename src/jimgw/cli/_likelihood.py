@@ -2,8 +2,10 @@ import logging
 from typing import Optional, Union
 
 import jax.numpy as jnp
+import numpy as np
 from ripplegw.interfaces import Waveform
 
+from jimgw.cli._calibration import read_envelope
 from jimgw.cli._config import (
     CLIInjectionRefParams,
     CLIOptimizerRefParams,
@@ -45,6 +47,27 @@ def _injection_reference(
     reference = to_likelihood_space(data_cfg.injection_parameters, ifos, waveform)
     logger.info("Using injection parameters as reference: %s", reference)
     return reference
+
+
+def _read_calibration(
+    cfg: LikelihoodConfig, data_cfg: DataConfig, ifos: list[GroundBased2G]
+) -> Optional[dict[str, dict[str, np.ndarray]]]:
+    """Return the prior of the calibration errors of each detector, or None without files."""
+    if isinstance(data_cfg, InjectionDataConfig) or data_cfg.calibration_files is None:
+        return None
+    assert data_cfg.calibration_correction is not None  # required with the files
+    calibration = {}
+    for ifo in ifos:
+        path = data_cfg.calibration_files[ifo.name]
+        logger.info("Loading %s calibration from %s", ifo.name, path)
+        calibration[ifo.name] = read_envelope(
+            path,
+            cfg.f_min,
+            min(cfg.f_max, float(ifo.data.sampling_frequency) / 2),
+            data_cfg.calibration_correction,
+            min_width=0.0,
+        )
+    return calibration
 
 
 def build_likelihood(
@@ -168,6 +191,7 @@ def build_likelihood(
             phase_marginalization=cfg.phase_marginalization,
             n_phases=binning.n_phases,
             compiled=binning.compiled,
+            calibration=_read_calibration(cfg, data_cfg, ifos),
         )
         logger.info(
             "Built mode-by-mode likelihood: f_min=%.1f, f_max=%.1f, n_bins=%d, compiled=%s",

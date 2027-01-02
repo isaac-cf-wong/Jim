@@ -24,7 +24,7 @@ from jax.experimental.compilation_cache import compilation_cache
 from jaxtyping import Array, Key
 
 from jimgw.samplers.base import Sampler
-from jimgw.samplers.config import _CheckpointMixin
+from jimgw.samplers.config import _checkpoint_caches, _CheckpointMixin
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,8 @@ def remove_checkpoint_and_jax_cache(
     if config.checkpoint_dir is not None:
         cache_dir = config.checkpoint_dir / "jax_cache"
         if jax.config.jax_compilation_cache_dir == str(cache_dir):
+            if str(cache_dir) not in _checkpoint_caches:
+                return  # The user has chosen this directory.
             jax.config.update("jax_compilation_cache_dir", None)
             compilation_cache.reset_cache()
         shutil.rmtree(cache_dir, ignore_errors=True)

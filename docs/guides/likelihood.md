@@ -242,9 +242,11 @@ likelihood = ModeBinnedTransientLikelihoodFD(
   With Cartesian spins, the prior must not change when both in-plane spins turn by the same angle.
   A box in `s1_x` and `s1_y` is not such a prior.
 - **Detectors:** the response must not depend on the frequency, so `earth_rotation` and `finite_arm_length` must be off.
-- **Compiled kernel:** `compiled=True` evaluates the same likelihood with C++ code that is generated for the given detectors, and it uses all cores for a batch of points.
-  It needs a CPU, double precision and the C++ compiler `c++`, and building it takes about a minute.
-  The slow parts of the precession angles are interpolated, so the values differ slightly from those of the portable code, and slightly with the other points of the batch.
+- **Compiled kernel:** `compiled=True` evaluates the same likelihood with code that is generated for the given detectors.
+  On a CPU it needs the C++ compiler `c++` and uses all cores for a batch of points.
+  On an NVIDIA GPU it needs the CUDA compiler `nvcc`.
+  Both need double precision, and building takes a minute or two.
+  The slow parts of the precession angles are interpolated, so the values differ slightly from those of the portable code, and on a CPU slightly with the other points of the batch.
   The compiled likelihood has no gradient.
 
 ### MultibandedTransientLikelihoodFD
@@ -391,13 +393,22 @@ supplies the full phase fit during initialization. The native walk
 evaluates the same fit internally. The joint detector frame is available for
 free sky positions. The tidal model uses the fixed sky.
 
-The calibration calculation factors the amplitude and phase blocks
-for each detector and applies their shared rank-two phase correction.
+The likelihood integrates over the calibration errors first and over
+the orbital phase second. With a calibration factor linear in the
+errors, the log likelihood at a fixed phase is a parabola in them, so
+the first integral is exact and has no limit on the size of the errors.
+The phase integral then uses evenly spaced points, up to 4,096, which
+is accurate for a matched filter up to about 1e6. The dense likelihood
+then corrects the result for the full calibration factor at the best
+errors. The binned likelihoods that guide the sampling keep the linear
+factor, and the final dense weights apply the full one.
+
+The native calculation factors the amplitude and phase blocks for each
+detector.
 Different spline sizes use zero padding. The native handlers operate
 in double precision and use the portable expressions for derivatives.
 Dense refits and posterior correction remain portable. The binned
-mode requires usable bins and uses the phase-only fallback for invalid
-calibration expansions. To run the portable binned control, omit all
+mode requires usable bins. To run the portable binned control, omit all
 kernel arguments. Also omit `binned_reweight` for the default dense sampler.
 
 ### One kernel per constrained walk

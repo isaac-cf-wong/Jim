@@ -1,5 +1,6 @@
 """Tests of the mode-by-mode binned likelihood of IMRPhenomXPHM."""
 
+import copy
 import importlib
 
 import jax
@@ -10,6 +11,8 @@ from jax.scipy.special import logsumexp
 
 from jimgw.core.single_event.detector import get_ET, get_H1, get_L1, get_V1
 from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+from jimgw.core.single_event.single_site import equivalent_positions, single_site
+from jimgw.core.single_event.time_utils import greenwich_mean_sidereal_time
 from jimgw.core.single_event.transform_utils import spin_angles_to_cartesian_spin
 from jimgw.core.single_event.transforms import SpinAnglesToCartesianSpinTransform
 from jimgw.core.single_event.waveform import RippleIMRPhenomD, RippleIMRPhenomXPHM
@@ -19,7 +22,9 @@ if not hasattr(xphm, "_coprecessing_modes"):
     pytest.skip("ripple without separate XPHM modes", allow_module_level=True)
 
 from jimgw.core.single_event import mode_binning_native
+from jimgw.core.single_event.aligned.likelihood import calibration_curve
 from jimgw.core.single_event.mode_binning import (
+    _ORDERS,
     ModeBinnedTransientLikelihoodFD,
     _lift,
     _turn_to_zero_phase,
@@ -197,6 +202,126 @@ def test_sampled_phase_matches_the_unbinned_likelihood(
     np.testing.assert_allclose(found, expected, rtol=0.0, atol=tolerance)
     every = len(binned.frequencies) - 1
     assert binned.n_bins == every if count == 2 else binned.n_bins < 0.6 * every
+
+
+def envelope(mean, width, f_max):
+    """Return a prior of the calibration errors with a smooth mean."""
+    x = np.linspace(0, 1, 10)
+    means = {"mu_A": mean * np.cos(3 * x), "mu_phi": mean * np.sin(4 * x + 1)}
+    widths = {name: np.full(10, width) for name in ("sigma_A", "sigma_phi")}
+    return {"f": np.geomspace(F_MIN, f_max, 10), **means, **widths}
+
+
+class Miscalibrated(Compiled):
+    """The waveform times a calibration factor."""
+
+    def __init__(self, calibration):
+        super().__init__(20.0)
+        self._calibration = calibration
+
+    def __call__(self, frequency, params):
+        factor = calibration_curve(np.asarray(frequency), self._calibration)[1]
+        return {k: x * factor for k, x in super().__call__(frequency, params).items()}
+
+
+@pytest.mark.slow
+def test_mean_calibration_multiplies_the_waveform(network):
+    """The binned and the unbinned values agree with a waveform that has the calibration in it."""
+    detectors, waveform = network
+    bounds = {"f_min": F_MIN, "f_max": F_MAX["H1"]}
+    calibration = envelope(0.1, 0.0, F_MAX["H1"])
+    found = ModeBinnedTransientLikelihoodFD(
+        detectors[:1],
+        waveform,
+        reference_parameters=REFERENCE,
+        calibration={"H1": calibration},
+        **bounds,
+    )
+    exact = TransientLikelihoodFD(detectors[:1], Miscalibrated(calibration), **bounds)
+    plain = TransientLikelihoodFD(detectors[:1], Compiled(20.0), **bounds)
+    binned, each, averaged = (
+        jax.jit(f)
+        for f in (
+            found.evaluate,
+            found.evaluate_every_frequency,
+            found.evaluate_with_calibration,
+        )
+    )
+    for i in range(3):
+        point = {k: x[i] for k, x in near_the_truth(3).items()}
+        expected = exact.evaluate(point)
+        assert abs(expected - plain.evaluate(point)) > 0.1
+        every = each(point)
+        np.testing.assert_allclose(every, expected, rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(binned(point), expected, rtol=0.0, atol=0.02)
+        # Without a width the average is the value at the mean.
+        average = averaged(point)
+        np.testing.assert_allclose(average, expected, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.slow
+def test_average_over_calibration_errors(network):
+    """Small errors change the value by what random calibrations give."""
+    detectors, waveform = network
+    bounds = {"f_min": F_MIN, "f_max": {name: F_MAX[name] for name in ("H1", "L1")}}
+    calibration = {name: envelope(0.05, 0.02, F_MAX[name]) for name in ("H1", "L1")}
+    found = ModeBinnedTransientLikelihoodFD(
+        detectors[:2],
+        waveform,
+        reference_parameters=REFERENCE,
+        calibration=calibration,
+        phase_marginalization=True,
+        **bounds,
+    )
+    assert found.has_calibration_errors
+    points = near_the_truth(4)
+    values = found.evaluate_samples_with_calibration(points)
+    # Copies of the same frequencies and modes, with a sum over random factors.
+    rng, expected = np.random.default_rng(0), []
+    frequencies = found.frequencies
+    groups = np.zeros((4, len(_ORDERS)))
+    groups[_ORDERS - 1, np.arange(len(_ORDERS))] = 1
+    turns = np.exp(2j * np.pi * np.arange(1, 5)[:, None] * np.arange(256) / 256)
+    for i in range(4):
+        point = {k: x[i] for k, x in points.items()} | {"phase_c": 0.0}
+        wave = jax.jit(found._mode_waveform)(
+            frequencies, found._prepare_parameters(point)
+        )
+        logs = 0.0
+        for j, detector in enumerate(detectors[:2]):
+            sky = {"p": wave.plus, "c": wave.cross}
+            params = found._in_earth_frame(found._prepare_parameters(point))
+            response = found._earth_frame_responses(frequencies, sky, params)[j]
+            strain = groups @ np.asarray(wave.modes * response)
+            basis, _ = calibration_curve(
+                np.asarray(frequencies), calibration[detector.name]
+            )
+            a, p = 0.02 * rng.standard_normal((2, 20000, 10)) @ np.asarray(basis).T
+            factor = (1 + a) * (2 + 1j * p) / (2 - 1j * p)
+            z = factor @ (strain * found._weighted_data(j)).T @ turns
+            pairs = strain.conj()[:, None] * strain[None] * found._detector_weight(j)
+            square = (np.abs(factor) ** 2 @ pairs.reshape(16, -1).T).reshape(-1, 4, 4)
+            power = np.einsum("nab,ak,bk->nk", square, turns.conj(), turns).real
+            logs = logs + z.real - power / 2
+        average = logsumexp(logs, axis=1) - np.log(256)
+        scale = np.exp(average - average.max())
+        assert scale.std() / scale.mean() / np.sqrt(len(scale)) < 0.03
+        expected.append(float(logsumexp(average) - np.log(len(average))))
+    np.testing.assert_allclose(values, expected, rtol=0.0, atol=0.1)
+
+
+@pytest.mark.parametrize("names", [(), ("L1",), ("H1", "L1")])
+def test_calibration_needs_exactly_the_detectors(noise, names):
+    detectors, waveform = noise
+    with pytest.raises(ValueError, match="exactly the detectors"):
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=REFERENCE,
+            f_min=F_MIN,
+            f_max=F_MAX["H1"],
+            calibration={name: envelope(0.0, 0.01, F_MAX["H1"]) for name in names},
+        )
 
 
 # The first reference has the masses and spins of the best point of a search for GW150914. With it,
@@ -421,7 +546,9 @@ def test_compiled_kernel_matches_the_portable_code(network, averaged, fixed):
     assert np.abs(found[good] - exact[good]).max() > 1e-3
 
 
-def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):
+def test_compiled_kernel_needs_a_known_platform_and_double_precision(
+    noise, monkeypatch
+):
     """The other platforms are refused before anything is built."""
     detectors, waveform = noise
 
@@ -432,8 +559,10 @@ def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):
 
     with jax.enable_x64(False), pytest.raises(ValueError, match="double precision"):
         build()
-    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    with pytest.raises(ValueError, match="needs the CPU backend of JAX, not 'gpu'"):
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    with pytest.raises(
+        ValueError, match="the CPU or the GPU backend of JAX, not 'tpu'"
+    ):
         build()
 
 
@@ -527,8 +656,188 @@ def test_the_average_accepts_a_spin_fixed_to_the_axis():
     assert likelihood.reference_parameters == expected | {"s1_x": 0.0, "s1_y": 0.0}
 
 
-def test_compiled_kernel_needs_a_compiler(monkeypatch):
+@pytest.mark.parametrize(("backend", "compiler"), [("cpu", "c\\+\\+"), ("gpu", "nvcc")])
+def test_compiled_kernel_needs_a_compiler(monkeypatch, backend, compiler):
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    monkeypatch.setattr(
+        mode_binning_native.shutil, "which", lambda name: f"/usr/bin/{name}"
+    )
     mode_binning_native.check_platform()
     monkeypatch.setattr(mode_binning_native.shutil, "which", lambda name: None)
-    with pytest.raises(ValueError, match="C\\+\\+ compiler"):
+    with pytest.raises(ValueError, match=f"compiler '{compiler}', which was not found"):
         mode_binning_native.check_platform()
+
+
+def test_panels_of_the_cuda_kernel_interpolate_a_smooth_function():
+    """The weights give a function at the check points and at the frequency of each mode."""
+    f = np.sort(np.r_[20.0, 1024.0, np.random.default_rng(0).uniform(20, 1024, 50)])
+    table = mode_binning_native._panels(f)
+    panels = table[: 20 * 28].reshape(20, 28)
+    modes = table[20 * 28 :].reshape(len(f), 4, 7)
+
+    def smooth(g):
+        return g ** (-5 / 3) + 0.1 / g
+
+    nodes, checks = panels[:, 1:7], panels[:, 7:10]
+    assert np.all((nodes > panels[:, :1]) & (checks[:, :1] >= 0.999 * panels[:, :1]))
+    found = np.einsum("pcn,pn->pc", panels[:, 10:].reshape(20, 3, 6), smooth(nodes))
+    np.testing.assert_allclose(found, smooth(checks), rtol=1e-6, atol=0.0)
+    chosen = smooth(nodes)[modes[..., 0].astype(int)]
+    found = np.sum(modes[..., 1:] * chosen, axis=-1)
+    expected = smooth(2 * f[:, None] / np.arange(1, 5))
+    np.testing.assert_allclose(found, expected, rtol=1e-6, atol=0.0)
+
+
+def test_panels_of_the_cuda_kernel_with_frequencies_on_the_nodes():
+    """A frequency on a node takes the value of this node, and its neighbours stay close to it."""
+    nodes = mode_binning_native._panels(np.array([20.0, 1024.0]))[: 20 * 28]
+    nodes = nodes.reshape(20, 28)[:, 1:7].ravel()
+    nodes = nodes[(nodes > 21) & (nodes < 1023)]
+    # The cube root of one of these neighbours is the node itself.
+    steps = 1 + np.finfo(float).eps * np.arange(-4, 5)
+    f = np.sort(np.r_[20.0, 1024.0, (nodes[:, None] * steps).ravel()])
+    table = mode_binning_native._panels(f)
+    assert np.isfinite(table).all()
+    weights = table[20 * 28 :].reshape(len(f), 4, 7)[1:-1, 1, 1:]
+    np.testing.assert_allclose(weights.max(axis=-1), 1, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(weights.sum(axis=-1), 1, rtol=1e-12, atol=0.0)
+
+
+def test_programs_and_kernel_do_not_contain_the_time_or_the_data_of_the_event():
+    """Two events differ only in the inputs of the JAX programs, so both use the same ones."""
+    found = []
+    for later, seed in ((0.0, 0), (1234567.25, 5)):
+        detectors = []
+        for i, get in enumerate((get_H1, get_L1)):
+            detector = get()
+            detector.load_and_set_psd()
+            detector.simulate_and_set_noise(
+                duration=2.0,
+                sampling_frequency=1024.0,
+                trigger_time=GPS + later,
+                post_trigger_duration=1.0,
+                f_min=F_MIN,
+                f_max=512.0,
+                rng_key=jax.random.key(seed + i),
+            )
+            detectors.append(detector)
+        binned = ModeBinnedTransientLikelihoodFD(
+            detectors,
+            RippleIMRPhenomXPHM(f_ref=20.0),
+            reference_parameters=REFERENCE,
+            phase_marginalization=True,
+        )
+        point = {k: jnp.asarray(v) for k, v in TRUTH.items() if k != "phase_c"}
+        programs = [
+            jax.jit(function).lower(point).as_text()
+            for function in (binned.evaluate, binned.evaluate_every_frequency)
+        ]
+        found.append((programs, binned._kernel_identity()))
+    assert found[0] == found[1]
+
+
+def test_time_of_the_event_is_an_input_of_the_program():
+    """JAX writes small constants into its programs, which would then serve only one event."""
+    programs = []
+    for later in (0.0, 1234567.25):
+        detectors, _ = simulated((get_H1, get_L1), signal=False)
+        for detector in detectors:
+            detector.data = copy.copy(detector.data)
+            detector.data.trigger_time += later
+            detector.data.start_time += later
+        binned = ModeBinnedTransientLikelihoodFD.__new__(
+            ModeBinnedTransientLikelihoodFD
+        )
+        binned._sources = tuple(detectors)
+        binned._set_clock()
+        point = {"ra": jnp.asarray(1.0), "t_c": jnp.asarray(0.01)}
+        programs.append(jax.jit(binned._in_earth_frame).lower(point).as_text())
+    assert programs[0] == programs[1]
+
+
+def test_responses_in_the_frame_of_the_earth():
+    """They are the responses of the detectors, also if one of them has an earlier start."""
+    detectors, _ = simulated((get_H1, get_L1, get_V1), signal=False)
+    detectors[1].data = copy.copy(detectors[1].data)
+    detectors[1].data.start_time -= 0.5
+    binned = ModeBinnedTransientLikelihoodFD.__new__(ModeBinnedTransientLikelihoodFD)
+    binned._sources = tuple(detectors)
+    binned._set_clock()
+    f = jnp.linspace(F_MIN, 512.0, 40)
+    sky = {"p": jnp.exp(1j * f / 50), "c": 0.4j * jnp.exp(1j * f / 70)}
+    found = binned._earth_frame_responses(f, sky, binned._in_earth_frame(TRUTH))
+    for detector, values in zip(detectors, found, strict=True):
+        expected = detector.fd_response(f, sky, TRUTH)
+        np.testing.assert_allclose(values, expected, rtol=1e-9, atol=0.0)
+
+
+def test_kernel_identity_has_all_that_the_response_depends_on():
+    """Other detectors, start times and settings give other code, and unknown classes none."""
+    detectors, _ = simulated((get_H1, get_L1, get_V1), signal=False)
+
+    def identity(detectors, averaged=True, f_ref=20.0):
+        binned = ModeBinnedTransientLikelihoodFD.__new__(
+            ModeBinnedTransientLikelihoodFD
+        )
+        binned._sources, binned._f_ref = tuple(detectors), f_ref
+        binned.phase_marginalization = averaged
+        binned._set_clock()
+        return binned._kernel_identity()
+
+    early = copy.copy(detectors[1])
+    early.data = copy.copy(early.data)
+    early.data.start_time -= 0.5
+    turned = copy.copy(detectors[1])
+    turned.xarm_azimuth = turned.xarm_azimuth + 0.1
+    found = [
+        identity(detectors[:2]),
+        identity(detectors),
+        identity(detectors[1::-1]),
+        identity([detectors[0], early]),
+        identity([detectors[0], turned]),
+        identity(detectors[:2], averaged=False),
+        identity(detectors[:2], f_ref=25.0),
+    ]
+    assert None not in found
+    assert len(set(found)) == len(found)
+    other = copy.copy(detectors[1])
+    other.__class__ = type("Other", (type(other),), {"__module__": "elsewhere"})
+    assert identity([detectors[0], other]) is None
+
+
+def test_one_site_cannot_tell_eight_sky_positions_apart(network):
+    """The turned and mirrored sources give the same likelihood, for a precessing binary."""
+    detectors, waveform = network
+    likelihood = ModeBinnedTransientLikelihoodFD(
+        detectors[:1],
+        waveform,
+        reference_parameters=REFERENCE,
+        f_min=F_MIN,
+        f_max=500.0,
+        phase_marginalization=True,
+        n_phases=4096,
+    )
+    angles = {"theta_jn": 1.1, "phi_jl": 1.0, "tilt_1": 1.0, "tilt_2": 0.8}
+    angles |= {"phi_12": 2.0, "a_1": 0.7, "a_2": 0.4, "q": 0.7, "M_c": 28.0}
+    angles |= {"ra": 1.375, "dec": -0.8, "psi": 0.4, "t_c": 0.004, "d_L": 500.0}
+    site = single_site(detectors[:1])
+    assert site is not None
+    found = equivalent_positions(
+        {k: np.array([v]) for k, v in angles.items()},
+        *site,
+        float(greenwich_mean_sidereal_time(GPS)),
+        np.asarray(detectors[0].vertex),
+    )
+    assert found is not None
+    spins = SpinAnglesToCartesianSpinTransform(freq_ref=20.0)
+    points = []
+    for p in found:
+        x = spins.forward(
+            {k: jnp.asarray(v[0]) for k, v in p.items()} | {"phase_c": 0.0}
+        )
+        q = x.pop("q")
+        points.append(x | {"eta": q / (1 + q) ** 2})
+    stacked = {k: jnp.stack([jnp.asarray(p[k]) for p in points]) for k in points[0]}
+    values = likelihood.evaluate_samples_every_frequency(stacked)
+    assert np.ptp([p["iota"] for p in points]) > 0.1
+    np.testing.assert_allclose(values, values[0], rtol=0, atol=1e-4)

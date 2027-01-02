@@ -261,6 +261,7 @@ def test_mode_binning_settings_are_passed_on(monkeypatch, detectors, kind, avera
         "fixed_parameters": {"psi": 0.3},
         "f_min": 20.0,
         "f_max": 512.0,
+        "calibration": None,
         "epsilon": 0.1,
         "phase_marginalization": averaged,
         "n_phases": 64,

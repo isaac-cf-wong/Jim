@@ -582,7 +582,8 @@ def test_checkpoint_interval_with_dir_ok(tmp_path):
 # ----------------------------------------------------------------------
 
 
-def test_configure_jax_cache_sets_dir(tmp_path):
+def test_configure_jax_cache_sets_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("JIM_JAX_CACHE_DIR")
     original = getattr(jax.config, "jax_compilation_cache_dir", None)
     try:
         BlackJAXNSAWConfig(

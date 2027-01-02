@@ -1195,6 +1195,55 @@ def test_mode_binning_refuses(path, value, message):
         PipelineConfig.model_validate(_changed(path, value))
 
 
+_FILES = {
+    "type": "file",
+    "detectors": ["H1", "L1"],
+    "trigger_time": 1126259462.4,
+    "strain_files": {"H1": "h.npz", "L1": "l.npz"},
+    "psd_files": {"H1": "h.txt", "L1": "l.txt"},
+    "calibration_files": {"H1": "ch.txt", "L1": "cl.txt"},
+    "calibration_correction": "template",
+}
+
+
+def _with_files(**changes):
+    """Return the XPHM template for data from files with calibration envelopes."""
+    raw = tomllib.loads(_XPHM_TEMPLATE)
+    raw["likelihood"]["mode_binning"]["reference_parameters"] = {
+        "type": "provided",
+        "values": raw["data"]["injection_parameters"],
+    }
+    raw["data"] = {k: v for k, v in (_FILES | changes).items() if v is not None}
+    return raw
+
+
+def test_mode_binning_accepts_calibration_files():
+    data = PipelineConfig.model_validate(_with_files()).data
+    assert data.calibration_correction == "template"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"calibration_correction": None},
+        {"calibration_files": None},
+        {"calibration_files": {"H1": "ch.txt"}},
+        {"calibration_files": {"H1": "a", "L1": "b", "V1": "c"}},
+        {"calibration_correction": "both"},
+    ],
+)
+def test_incomplete_calibration_files_are_refused(changes):
+    with pytest.raises(ValidationError, match="calibration_"):
+        PipelineConfig.model_validate(_with_files(**changes))
+
+
+def test_other_likelihoods_refuse_calibration_files():
+    raw = _with_files()
+    del raw["likelihood"]["mode_binning"]
+    with pytest.raises(ValidationError, match="needs likelihood.mode_binning"):
+        PipelineConfig.model_validate(raw)
+
+
 def _spins(**priors):
     """Return the XPHM template with other priors on the spins."""
     raw = tomllib.loads(_XPHM_TEMPLATE)

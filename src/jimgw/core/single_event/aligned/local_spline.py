@@ -4,6 +4,8 @@ from itertools import pairwise
 
 import numpy as np
 
+from jimgw.core.single_event.aligned.limits import check_widths
+
 
 def _prior(nodes, size, sigma):
     from scipy.interpolate import BSpline
@@ -64,10 +66,9 @@ def fast_prior(band):
         sites not in (2, 3)
         or any(b.shape != (len(band.grid), 10) for b in band.basis)
         or sigmas.shape != (20 * sites,)
-        or not np.isfinite(sigmas).all()
-        or np.any(sigmas <= 0)
     ):
         raise ValueError("Fast walks require ten-node banded tables")
+    check_widths(sigmas)
     metadata = []
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for pair in sigmas.reshape(sites, 2, 10):
