@@ -339,7 +339,9 @@ For native CPU and CUDA runs on Linux and macOS, `jim-run` looks for a compatibl
 Keep the compiler installed even for repeat runs.
 Jim uses it to check the build flags, target, toolchain and headers, including the generated ripple tables.
 Changes to those inputs trigger a new build.
-The cache stores only native code.
+For IMRPhenomXPHM, the cache also keeps the generated source code.
+It depends on the detectors and the settings, but not on the time or the data of the event, so a new event uses the same kernel.
+The cache stores no data and no results.
 Each invocation reads the current data and settings, runs inference and writes a new set of results.
 JAX compilation has a separate cache.
 
@@ -370,7 +372,7 @@ To free disk space, remove the `*.bin` files from Jim's native cache directory w
 ### Reuse the programs compiled by JAX
 
 `jim-run` lets JAX keep its compiled programs on disk, so a later run does not compile the same program again.
-Programs that contain the data of an event are only reused for the same data and settings.
+A new event can use many of them again if its data have the same duration and the settings are the same.
 By default, Jim uses `$XDG_CACHE_HOME/jimgw/jax` or `~/.cache/jimgw/jax`, with a separate directory for each type of processor.
 Set `JIM_JAX_CACHE_DIR` to an absolute path to choose a different private directory, or to `off` for no cache.
 If you set `JAX_COMPILATION_CACHE_DIR`, Jim keeps your directory.

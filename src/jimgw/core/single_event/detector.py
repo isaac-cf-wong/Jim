@@ -557,7 +557,43 @@ class GroundBased2G(Detector):
         time_shift = geocenter_delay + (
             self.data.trigger_time - self.data.start_time + params["t_c"]
         )
+        return self._combine(frequency, h_sky, antenna_pattern, time_shift)
 
+    def earth_frame_response(
+        self,
+        frequency: Float[Array, " n_sample"],
+        h_sky: dict[str, Float[Array, " n_sample"]],
+        longitude: FloatLike,
+        dec: FloatLike,
+        psi: FloatLike,
+        arrival: FloatLike,
+    ) -> Complex[Array, " n_sample"]:
+        """Return the response without the trigger time, for a source given in the frame of the Earth.
+
+        Args:
+            frequency: Frequencies in Hz.
+            h_sky: Waveforms in the sky frame by polarization name.
+            longitude: Right ascension minus the Greenwich mean sidereal time in radians.
+            dec: Declination in radians.
+            psi: Polarization angle in radians.
+            arrival: Arrival time at the center of the Earth after the start of the data in s.
+
+        Returns:
+            Array: The same strain as from ``fd_response`` in the long-wavelength approximation
+                without the rotation of the Earth.
+        """
+        antenna_pattern = self.antenna_pattern(longitude, dec, psi, 0.0)
+        delay = self.delay_from_geocenter(longitude, dec, 0.0)
+        return self._combine(frequency, h_sky, antenna_pattern, delay + arrival)
+
+    @staticmethod
+    def _combine(
+        frequency: Float[Array, " n_sample"],
+        h_sky: dict[str, Float[Array, " n_sample"]],
+        antenna_pattern: Mapping[str, ComplexLike],
+        time_shift: FloatLike,
+    ) -> Complex[Array, " n_sample"]:
+        """Add the polarizations with their antenna patterns and shift the sum in time."""
         h_detector = jax.tree_util.tree_map(
             lambda h, antenna: h * antenna,
             h_sky,

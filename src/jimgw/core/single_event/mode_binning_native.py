@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Optional
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +16,7 @@ import numpy as np
 from jaxtyping import Array, Complex, Float
 from ripplegw.waveforms.cbc.IMRPhenomX import gpu_source, lane_source, slow_angles
 
-from jimgw.core.single_event.native_cache import NativeCache
+from jimgw.core.single_event.native_cache import NativeCache, generated_code
 from jimgw.typing import FloatScalar
 
 # The registered functions need their libraries for the rest of the process.
@@ -57,6 +58,7 @@ def build(
     binary: Callable,
     size: int,
     f_ref: float,
+    identity: Optional[tuple[object, ...]] = None,
 ) -> str:
     """Generate and compile the kernel, and register it with JAX.
 
@@ -71,19 +73,27 @@ def build(
             reference phase and the inclination.
         size: Number of parameters.
         f_ref: Reference frequency in Hz.
+        identity: All that the functions depend on besides the code of Jim and ripple. With it,
+            the generated code is kept on disk. Without it, the code is always generated.
 
     Returns:
         str: Name of the registered function.
     """
     check_platform()
     gpu = on_gpu()
-    if gpu:
+
+    def generate() -> str:
+        if not gpu:
+            return slow_angles.source(strain, binary, size, f_ref)
         # Two small steps run faster on a GPU than a large one.
         code = slow_angles.source(response, binary, size, f_ref)
         code += "\n" + lane_source.source(modes, size, "Modes")
-        code = gpu_source.source(code)
+        return gpu_source.source(code)
+
+    if identity is None:
+        code = generate()
     else:
-        code = slow_angles.source(strain, binary, size, f_ref)
+        code = generated_code(("mode_binning", gpu, size, f_ref, *identity), generate)
     source = Path(__file__).with_name("mode_binning.cu" if gpu else "mode_binning.cc")
     with TemporaryDirectory() as folder:
         include = Path(folder).resolve()

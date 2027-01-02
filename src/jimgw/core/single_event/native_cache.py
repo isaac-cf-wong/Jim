@@ -8,11 +8,16 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import jax
+import ripplegw
+
+import jimgw
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +152,51 @@ def _publish(entry, data):
         path.write_bytes(hashlib.sha256(entry.name.encode() + data).digest() + data)
         path.chmod(0o600)
         os.replace(path, entry)
+
+
+def _packages() -> str:
+    """Return a digest of the code of Jim and ripple, which generates the code of the kernels."""
+    found = hashlib.sha256()
+    for package in (jimgw, ripplegw):
+        root = Path(package.__path__[0])
+        for path in sorted(root.rglob("*")):
+            if path.suffix in (".py", ".h", ".txt"):
+                found.update(f"{package.__name__}/{path.relative_to(root)}\0".encode())
+                found.update(hashlib.sha256(path.read_bytes()).digest())
+    return found.hexdigest()
+
+
+def generated_code(identity: tuple[object, ...], generate: Callable[[], str]) -> str:
+    """Return generated code from the native cache, or generate it and keep it there.
+
+    Args:
+        identity: All that the code depends on besides the versions of the packages. Two equal
+            identities must give the same code.
+        generate: Function that returns the code.
+
+    Returns:
+        str: The code.
+    """
+    if os.name != "posix" or os.getenv("JIM_NATIVE_CACHE_DIR") == "off":
+        return generate()
+    try:
+        versions = [version(name) for name in ("jax", "jaxlib", "numpy")]
+        key = repr(("generated-v1", sys.version, versions, _packages(), identity))
+        name = hashlib.sha256(key.encode()).hexdigest() + ".src"
+        entry = private_directory("JIM_NATIVE_CACHE_DIR", "native") / name
+        data = _read(entry)
+    except _CACHE_ERRORS as exc:
+        logger.warning("Native cache unavailable (%s). Generating the code.", exc)
+        return generate()
+    if data is not None:
+        logger.info("Using the generated code of an earlier run")
+        return data.decode()
+    code = generate()
+    try:
+        _publish(entry, code.encode())
+    except _CACHE_ERRORS as exc:
+        logger.warning("Could not keep the generated code: %s", exc)
+    return code
 
 
 class NativeCache:

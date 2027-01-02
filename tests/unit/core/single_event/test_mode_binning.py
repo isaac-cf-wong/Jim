@@ -1,5 +1,6 @@
 """Tests of the mode-by-mode binned likelihood of IMRPhenomXPHM."""
 
+import copy
 import importlib
 
 import jax
@@ -576,3 +577,86 @@ def test_panels_of_the_cuda_kernel_with_frequencies_on_the_nodes():
     weights = table[20 * 28 :].reshape(len(f), 4, 7)[1:-1, 1, 1:]
     np.testing.assert_allclose(weights.max(axis=-1), 1, rtol=1e-12, atol=0.0)
     np.testing.assert_allclose(weights.sum(axis=-1), 1, rtol=1e-12, atol=0.0)
+
+
+def test_programs_and_kernel_do_not_contain_the_time_or_the_data_of_the_event():
+    """Two events differ only in the inputs of the JAX programs, so both use the same ones."""
+    found = []
+    for later, seed in ((0.0, 0), (1234567.25, 5)):
+        detectors = []
+        for i, get in enumerate((get_H1, get_L1)):
+            detector = get()
+            detector.load_and_set_psd()
+            detector.simulate_and_set_noise(
+                duration=2.0,
+                sampling_frequency=1024.0,
+                trigger_time=GPS + later,
+                post_trigger_duration=1.0,
+                f_min=F_MIN,
+                f_max=512.0,
+                rng_key=jax.random.key(seed + i),
+            )
+            detectors.append(detector)
+        binned = ModeBinnedTransientLikelihoodFD(
+            detectors,
+            RippleIMRPhenomXPHM(f_ref=20.0),
+            reference_parameters=REFERENCE,
+            phase_marginalization=True,
+        )
+        point = {k: jnp.asarray(v) for k, v in TRUTH.items() if k != "phase_c"}
+        programs = [
+            jax.jit(function).lower(point).as_text()
+            for function in (binned.evaluate, binned.evaluate_every_frequency)
+        ]
+        found.append((programs, binned._kernel_identity()))
+    assert found[0] == found[1]
+
+
+def test_responses_in_the_frame_of_the_earth():
+    """They are the responses of the detectors, also if one of them has an earlier start."""
+    detectors, _ = simulated((get_H1, get_L1, get_V1), signal=False)
+    detectors[1].data = copy.copy(detectors[1].data)
+    detectors[1].data.start_time -= 0.5
+    binned = ModeBinnedTransientLikelihoodFD.__new__(ModeBinnedTransientLikelihoodFD)
+    binned._sources = tuple(detectors)
+    binned._set_clock()
+    f = jnp.linspace(F_MIN, 512.0, 40)
+    sky = {"p": jnp.exp(1j * f / 50), "c": 0.4j * jnp.exp(1j * f / 70)}
+    found = binned._earth_frame_responses(f, sky, binned._in_earth_frame(TRUTH))
+    for detector, values in zip(detectors, found, strict=True):
+        expected = detector.fd_response(f, sky, TRUTH)
+        np.testing.assert_allclose(values, expected, rtol=1e-9, atol=0.0)
+
+
+def test_kernel_identity_has_all_that_the_response_depends_on():
+    """Other detectors, start times and settings give other code, and unknown classes none."""
+    detectors, _ = simulated((get_H1, get_L1, get_V1), signal=False)
+
+    def identity(detectors, averaged=True, f_ref=20.0):
+        binned = ModeBinnedTransientLikelihoodFD.__new__(
+            ModeBinnedTransientLikelihoodFD
+        )
+        binned._sources, binned._f_ref = tuple(detectors), f_ref
+        binned.phase_marginalization = averaged
+        binned._set_clock()
+        return binned._kernel_identity()
+
+    early = copy.copy(detectors[1])
+    early.data = copy.copy(early.data)
+    early.data.start_time -= 0.5
+    turned = copy.copy(detectors[1])
+    turned.xarm_azimuth = turned.xarm_azimuth + 0.1
+    found = [
+        identity(detectors[:2]),
+        identity(detectors),
+        identity(detectors[1::-1]),
+        identity([detectors[0], early]),
+        identity([detectors[0], turned]),
+        identity(detectors[:2], averaged=False),
+        identity(detectors[:2], f_ref=25.0),
+    ]
+    assert None not in found
+    assert len(set(found)) == len(found)
+    other = copy.copy(detectors[1])
+    other.__class__ = type("Other", (type(other),), {"__module__": "elsewhere"})
+    assert identity([detectors[0], other]) is None
