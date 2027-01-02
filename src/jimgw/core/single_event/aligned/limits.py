@@ -4,6 +4,8 @@ import numpy as np
 
 # The native check kernel handles one replaced point per thread.
 _CUDA_DELETE_LIMIT = 1024
+# Calibration widths of the fast walk. Far outside this range, the single-precision determinant is not finite on CUDA.
+WIDTH_RANGE = (1e-5, 1e3)
 
 
 def check_schedule(
@@ -38,6 +40,29 @@ def check_schedule(
         raise ValueError(
             f"Invalid edge stage size: final_edge_fit on cuda replaces at most "
             f"{_CUDA_DELETE_LIMIT} points at once"
+        )
+
+
+def widths_in_range(widths: np.ndarray) -> bool:
+    """Whether the fast walk supports all calibration widths, allowing for limits in single precision."""
+    low, high = WIDTH_RANGE
+    inside = (widths >= low * (1 - 1e-7)) & (widths <= high * (1 + 1e-7))
+    return bool(np.size(inside) > 0 and np.all(inside))
+
+
+def check_widths(widths: np.ndarray) -> None:
+    """Refuse calibration widths that the fast walk does not support.
+
+    Args:
+        widths: Standard deviations at the calibration nodes of all detectors.
+
+    Raises:
+        ValueError: If there is no width, or if a width is outside the supported range.
+    """
+    if not widths_in_range(widths):
+        low, high = WIDTH_RANGE
+        raise ValueError(
+            f"Fast walks require calibration standard deviations from {low:g} to {high:g}"
         )
 
 
