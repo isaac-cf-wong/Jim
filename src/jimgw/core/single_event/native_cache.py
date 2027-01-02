@@ -49,14 +49,23 @@ def private_directory(variable: str, name: str) -> Path:
     if not root.is_absolute():
         raise ValueError(f"{variable} must be an absolute path")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = root.lstat()
+    check_private(root)
+    return root
+
+
+def check_private(directory: Path) -> None:
+    """Raise an error unless this user owns the directory and no one else can use it.
+
+    Args:
+        directory: The directory.
+    """
+    info = directory.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.geteuid()
         or info.st_mode & 0o077
     ):
         raise ValueError("The cache must be a private directory owned by this user")
-    return root
 
 
 def _probe(*args):
