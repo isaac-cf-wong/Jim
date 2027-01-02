@@ -6,6 +6,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 import tomli_w
@@ -37,12 +38,13 @@ def test_check_needs_a_compiler_for_the_kernel_only(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     raw = tomllib.loads((TEMPLATES / "lightning-xphm.toml").read_text())
     path = tmp_path / "xphm.toml"
+    compiler = "c++" if jax.default_backend() == "cpu" else "nvcc"
     for compiled, code in ((True, 2), (False, 0)):
         raw["likelihood"]["mode_binning"]["compiled"] = compiled
         path.write_text(tomli_w.dumps(raw))
         result = CliRunner().invoke(app, [str(path), "--check"])
         assert result.exit_code == code, result.output
-        assert ("'c++'" in result.output) == compiled
+        assert (f"'{compiler}'" in result.output) == compiled
 
 
 @pytest.mark.slow
