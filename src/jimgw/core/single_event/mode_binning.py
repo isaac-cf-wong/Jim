@@ -583,11 +583,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         """Keep the angle of the Earth at the trigger time, and the trigger time after each start of the data."""
         data = self._sources[0].data
         gmst = cached_greenwich_mean_sidereal_time(data.trigger_time)
-        # One array, because JAX writes single numbers into its programs. Without the time of the
-        # event in them, the programs and the kernel also serve other events.
-        self._clock = jnp.array(
-            [jnp.mod(gmst, 2 * jnp.pi), data.trigger_time - data.start_time]
-        )
+        clock = [jnp.mod(gmst, 2 * jnp.pi), data.trigger_time - data.start_time]
+        # JAX writes constants of up to 1024 bytes into its programs, and passes larger ones as
+        # inputs. The zeros make the array large enough, so the programs also serve other events.
+        self._clock = jnp.zeros(256).at[:2].set(jnp.array(clock))
         self._earlier = tuple(
             float(data.start_time - x.data.start_time) for x in self._sources
         )

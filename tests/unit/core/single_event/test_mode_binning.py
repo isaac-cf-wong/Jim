@@ -612,6 +612,25 @@ def test_programs_and_kernel_do_not_contain_the_time_or_the_data_of_the_event():
     assert found[0] == found[1]
 
 
+def test_time_of_the_event_is_an_input_of_the_program():
+    """JAX writes small constants into its programs, which would then serve only one event."""
+    programs = []
+    for later in (0.0, 1234567.25):
+        detectors, _ = simulated((get_H1, get_L1), signal=False)
+        for detector in detectors:
+            detector.data = copy.copy(detector.data)
+            detector.data.trigger_time += later
+            detector.data.start_time += later
+        binned = ModeBinnedTransientLikelihoodFD.__new__(
+            ModeBinnedTransientLikelihoodFD
+        )
+        binned._sources = tuple(detectors)
+        binned._set_clock()
+        point = {"ra": jnp.asarray(1.0), "t_c": jnp.asarray(0.01)}
+        programs.append(jax.jit(binned._in_earth_frame).lower(point).as_text())
+    assert programs[0] == programs[1]
+
+
 def test_responses_in_the_frame_of_the_earth():
     """They are the responses of the detectors, also if one of them has an earlier start."""
     detectors, _ = simulated((get_H1, get_L1, get_V1), signal=False)
