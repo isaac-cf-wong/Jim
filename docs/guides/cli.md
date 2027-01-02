@@ -376,6 +376,7 @@ A new event can use many of them again if its data have the same duration and th
 By default, Jim uses `$XDG_CACHE_HOME/jimgw/jax` or `~/.cache/jimgw/jax`, with a separate directory for each type of processor.
 Set `JIM_JAX_CACHE_DIR` to an absolute path to choose a different private directory, or to `off` for no cache.
 If you set `JAX_COMPILATION_CACHE_DIR`, Jim keeps your directory.
+These choices also hold for samplers that write checkpoints.
 Jim does not limit the size of the cache.
 To free disk space, remove the directory while no runs are using it.
 

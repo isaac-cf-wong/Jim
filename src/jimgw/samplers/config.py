@@ -7,6 +7,7 @@ Each sampler has its own ``*Config`` class discriminated by a ``type`` literal;
 """
 
 import logging
+import os
 import pickle
 import time
 import warnings
@@ -118,13 +119,20 @@ class _CheckpointMixin(BaseModel):
         ``jax_persistent_cache_min_compile_time_secs`` to ``0.0`` so that all
         compilations are cached regardless of their duration.
 
-        No-op if ``checkpoint_dir`` is ``None``.  Safe to call multiple times.
+        No-op if ``checkpoint_dir`` is ``None``, if ``JIM_JAX_CACHE_DIR`` is ``off``, or if JAX
+        already has a directory that does not belong to a checkpoint, such as that of
+        ``jim-run`` or of the user.  Safe to call multiple times.
         """
-        if self.checkpoint_dir is None:
+        if self.checkpoint_dir is None or os.environ.get("JIM_JAX_CACHE_DIR") == "off":
+            return
+        current = jax.config.jax_compilation_cache_dir
+        if current and Path(current).name != "jax_cache":
             return
 
         cache_dir = self.checkpoint_dir / "jax_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # Programs are executable code, so only this user may write them.
+        cache_dir.mkdir(mode=0o700, exist_ok=True)
         if jax.config.jax_compilation_cache_dir != str(cache_dir):
             # Changing the setting alone leaves JAX's previous cache handle open.
             compilation_cache.reset_cache()
