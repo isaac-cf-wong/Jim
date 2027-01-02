@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 _CHECKED_SAMPLES, _LARGEST_DIFFERENCE = 256, 0.5
 # Smallest efficiency of the weights that correct the error of the frequency bins without a warning.
 _LOWEST_EFFICIENCY = 0.4
+# The same for the weights that include the calibration errors.
+_LOWEST_CALIBRATION_EFFICIENCY = 0.1
 
 
 def write_outputs(jim, cfg) -> None:
@@ -50,6 +52,8 @@ def write_outputs(jim, cfg) -> None:
     if isinstance(jim.likelihood, ModeBinnedTransientLikelihoodFD):
         samples = _weigh_samples(jim, samples, scalar_diag)
         scalar_diag.update(_check_samples(jim, samples))
+        if jim.likelihood.has_calibration_errors:
+            samples = _include_calibration(jim, samples, scalar_diag)
     samples_path = out_dir / "samples.npz"
     # NumPy's stubs do not model dynamically named arrays unpacked as kwargs.
     np.savez(samples_path, **{k: np.asarray(v) for k, v in samples.items()})  # ty: ignore[invalid-argument-type]
@@ -131,10 +135,7 @@ def _weigh_samples(
             "The samples are not corrected. Do not use these results."
         )
         return samples
-    top = change.max()
-    weights = np.exp(change - top)
-    efficiency = float(weights.sum() ** 2 / (len(weights) * (weights**2).sum()))
-    shift = float(top + np.log(weights.mean()))
+    chosen, efficiency, shift = _draw_by_weight(change, diagnostics)
     # JSON has no infinity, which a likelihood of zero would give.
     distance = np.abs(change[np.isfinite(change)])
     diagnostics.update(
@@ -143,10 +144,6 @@ def _weigh_samples(
         binning_median_difference=float(np.median(distance)),
         binning_largest_difference=float(distance.max()),
     )
-    if "log_Z" in diagnostics:
-        diagnostics["log_Z"] += shift
-    if "ess" in diagnostics:
-        diagnostics["ess"] *= efficiency
     if efficiency < _LOWEST_EFFICIENCY:
         logger.warning(
             "The frequency bins are not accurate enough: their error costs all but %.0f%% of the "
@@ -154,15 +151,76 @@ def _weigh_samples(
             "fit, or a smaller epsilon.",
             100 * efficiency,
         )
+    return {
+        name: x[chosen] for name, x in (samples | {"log_likelihood": exact}).items()
+    }
+
+
+def _draw_by_weight(
+    change: np.ndarray, diagnostics: dict
+) -> tuple[np.ndarray, float, float]:
+    """Draw samples again for a change of their log likelihoods, and update the evidence.
+
+    Return the samples drawn, the efficiency of the weights and the change of the log evidence.
+    """
+    top = change.max()
+    weights = np.exp(change - top)
+    efficiency = float(weights.sum() ** 2 / (len(weights) * (weights**2).sum()))
+    shift = float(top + np.log(weights.mean()))
+    if "log_Z" in diagnostics:
+        diagnostics["log_Z"] += shift
+    if "ess" in diagnostics:
+        diagnostics["ess"] *= efficiency
     # Equal steps through the sum of the weights copy each sample about as often as its weight says.
     rng = np.random.default_rng(0)
     steps = (np.arange(len(weights)) + rng.random()) / len(weights)
     total = np.cumsum(weights)
     chosen = np.searchsorted(total / total[-1], steps, side="right")
     chosen = rng.permutation(np.minimum(chosen, np.flatnonzero(weights)[-1]))
-    return {
-        name: x[chosen] for name, x in (samples | {"log_likelihood": exact}).items()
-    }
+    return chosen, efficiency, shift
+
+
+def _include_calibration(
+    jim, samples: dict[str, np.ndarray], diagnostics: dict
+) -> dict[str, np.ndarray]:
+    """Weight the samples for the calibration errors, and return them with equal weights.
+
+    The sampler uses the mean calibration. The weight of a sample is the ratio of its likelihood
+    averaged over the calibration errors to that at the mean.
+    """
+    # Copies of a sample, from the weights for the bins, are evaluated only once.
+    names = list(jim.prior_parameter_names)
+    _, first, copies = np.unique(
+        np.column_stack([samples[name] for name in names]),
+        axis=0,
+        return_index=True,
+        return_inverse=True,
+    )
+    points = _likelihood_points(jim, {name: samples[name][first] for name in names})
+    try:
+        wide = jim.likelihood.evaluate_samples_with_calibration(points)
+    except Exception as exc:  # noqa: BLE001 - output generation must not fail a run
+        logger.warning("The calibration errors are not included: %s", exc)
+        return samples
+    wide = wide[copies.ravel()]
+    change = wide - samples["log_likelihood"]
+    if not (change < np.inf).all() or not np.isfinite(change).any():
+        logger.warning(
+            "The calibration errors are not included, because the likelihood with them is not a "
+            "number for some samples. Do not use these results."
+        )
+        return samples
+    chosen, efficiency, shift = _draw_by_weight(change, diagnostics)
+    diagnostics.update(
+        calibration_efficiency=efficiency, calibration_log_Z_change=shift
+    )
+    if efficiency < _LOWEST_CALIBRATION_EFFICIENCY:
+        logger.warning(
+            "The calibration errors change the result too much to include them by weights: only "
+            "%.0f%% of the samples are left. Do not use these results.",
+            100 * efficiency,
+        )
+    return {name: x[chosen] for name, x in (samples | {"log_likelihood": wide}).items()}
 
 
 def _check_samples(jim, samples: dict[str, np.ndarray]) -> dict[str, float]:

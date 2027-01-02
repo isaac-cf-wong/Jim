@@ -20,7 +20,9 @@ if not hasattr(xphm, "_coprecessing_modes"):
     pytest.skip("ripple without separate XPHM modes", allow_module_level=True)
 
 from jimgw.core.single_event import mode_binning_native
+from jimgw.core.single_event.aligned.likelihood import calibration_curve
 from jimgw.core.single_event.mode_binning import (
+    _ORDERS,
     ModeBinnedTransientLikelihoodFD,
     _lift,
     _turn_to_zero_phase,
@@ -198,6 +200,126 @@ def test_sampled_phase_matches_the_unbinned_likelihood(
     np.testing.assert_allclose(found, expected, rtol=0.0, atol=tolerance)
     every = len(binned.frequencies) - 1
     assert binned.n_bins == every if count == 2 else binned.n_bins < 0.6 * every
+
+
+def envelope(mean, width, f_max):
+    """Return a prior of the calibration errors with a smooth mean."""
+    x = np.linspace(0, 1, 10)
+    means = {"mu_A": mean * np.cos(3 * x), "mu_phi": mean * np.sin(4 * x + 1)}
+    widths = {name: np.full(10, width) for name in ("sigma_A", "sigma_phi")}
+    return {"f": np.geomspace(F_MIN, f_max, 10), **means, **widths}
+
+
+class Miscalibrated(Compiled):
+    """The waveform times a calibration factor."""
+
+    def __init__(self, calibration):
+        super().__init__(20.0)
+        self._calibration = calibration
+
+    def __call__(self, frequency, params):
+        factor = calibration_curve(np.asarray(frequency), self._calibration)[1]
+        return {k: x * factor for k, x in super().__call__(frequency, params).items()}
+
+
+@pytest.mark.slow
+def test_mean_calibration_multiplies_the_waveform(network):
+    """The binned and the unbinned values agree with a waveform that has the calibration in it."""
+    detectors, waveform = network
+    bounds = {"f_min": F_MIN, "f_max": F_MAX["H1"]}
+    calibration = envelope(0.1, 0.0, F_MAX["H1"])
+    found = ModeBinnedTransientLikelihoodFD(
+        detectors[:1],
+        waveform,
+        reference_parameters=REFERENCE,
+        calibration={"H1": calibration},
+        **bounds,
+    )
+    exact = TransientLikelihoodFD(detectors[:1], Miscalibrated(calibration), **bounds)
+    plain = TransientLikelihoodFD(detectors[:1], Compiled(20.0), **bounds)
+    binned, each, averaged = (
+        jax.jit(f)
+        for f in (
+            found.evaluate,
+            found.evaluate_every_frequency,
+            found.evaluate_with_calibration,
+        )
+    )
+    for i in range(3):
+        point = {k: x[i] for k, x in near_the_truth(3).items()}
+        expected = exact.evaluate(point)
+        assert abs(expected - plain.evaluate(point)) > 0.1
+        every = each(point)
+        np.testing.assert_allclose(every, expected, rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(binned(point), expected, rtol=0.0, atol=0.02)
+        # Without a width the average is the value at the mean.
+        average = averaged(point)
+        np.testing.assert_allclose(average, expected, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.slow
+def test_average_over_calibration_errors(network):
+    """Small errors change the value by what random calibrations give."""
+    detectors, waveform = network
+    bounds = {"f_min": F_MIN, "f_max": {name: F_MAX[name] for name in ("H1", "L1")}}
+    calibration = {name: envelope(0.05, 0.02, F_MAX[name]) for name in ("H1", "L1")}
+    found = ModeBinnedTransientLikelihoodFD(
+        detectors[:2],
+        waveform,
+        reference_parameters=REFERENCE,
+        calibration=calibration,
+        phase_marginalization=True,
+        **bounds,
+    )
+    assert found.has_calibration_errors
+    points = near_the_truth(4)
+    values = found.evaluate_samples_with_calibration(points)
+    # Copies of the same frequencies and modes, with a sum over random factors.
+    rng, expected = np.random.default_rng(0), []
+    frequencies = found.frequencies
+    groups = np.zeros((4, len(_ORDERS)))
+    groups[_ORDERS - 1, np.arange(len(_ORDERS))] = 1
+    turns = np.exp(2j * np.pi * np.arange(1, 5)[:, None] * np.arange(256) / 256)
+    for i in range(4):
+        point = {k: x[i] for k, x in points.items()} | {"phase_c": 0.0}
+        wave = jax.jit(found._mode_waveform)(
+            frequencies, found._prepare_parameters(point)
+        )
+        logs = 0.0
+        for j, detector in enumerate(detectors[:2]):
+            sky = {"p": wave.plus, "c": wave.cross}
+            params = found._in_earth_frame(found._prepare_parameters(point))
+            response = found._earth_frame_responses(frequencies, sky, params)[j]
+            strain = groups @ np.asarray(wave.modes * response)
+            basis, _ = calibration_curve(
+                np.asarray(frequencies), calibration[detector.name]
+            )
+            a, p = 0.02 * rng.standard_normal((2, 20000, 10)) @ np.asarray(basis).T
+            factor = (1 + a) * (2 + 1j * p) / (2 - 1j * p)
+            z = factor @ (strain * found._weighted_data(j)).T @ turns
+            pairs = strain.conj()[:, None] * strain[None] * found._detector_weight(j)
+            square = (np.abs(factor) ** 2 @ pairs.reshape(16, -1).T).reshape(-1, 4, 4)
+            power = np.einsum("nab,ak,bk->nk", square, turns.conj(), turns).real
+            logs = logs + z.real - power / 2
+        average = logsumexp(logs, axis=1) - np.log(256)
+        scale = np.exp(average - average.max())
+        assert scale.std() / scale.mean() / np.sqrt(len(scale)) < 0.03
+        expected.append(float(logsumexp(average) - np.log(len(average))))
+    np.testing.assert_allclose(values, expected, rtol=0.0, atol=0.1)
+
+
+@pytest.mark.parametrize("names", [(), ("L1",), ("H1", "L1")])
+def test_calibration_needs_exactly_the_detectors(noise, names):
+    detectors, waveform = noise
+    with pytest.raises(ValueError, match="exactly the detectors"):
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=REFERENCE,
+            f_min=F_MIN,
+            f_max=F_MAX["H1"],
+            calibration={name: envelope(0.0, 0.01, F_MAX["H1"]) for name in names},
+        )
 
 
 # The first reference has the masses and spins of the best point of a search for GW150914. With it,

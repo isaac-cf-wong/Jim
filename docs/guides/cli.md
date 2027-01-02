@@ -565,6 +565,8 @@ PSD and ASD formats are described in the note on PSD and ASD files below.
 | `strain_files` | dict[str, path] | — | Map from individual detector name to strain file (any supported format) |
 | `psd_files` | dict[str, path] | — | Map from detector name to PSD file. Exactly one of `psd_files` and `asd_files` is required. |
 | `asd_files` | dict[str, path] | — | Map from detector name to ASD file. Exactly one of `psd_files` and `asd_files` is required. |
+| `calibration_files` | dict[str, path] | — | Calibration envelope of each detector, for `likelihood.mode_binning` (also with `type = "gwosc"`). |
+| `calibration_correction` | str | — | `"data"` if the envelopes correct the data, `"template"` if they correct the waveform. Required with `calibration_files`. |
 | `strain_channels` | dict[str, str] | `{}` | Channel name per detector for GWF/HDF5 files (e.g. `"H1:GDS-CALIB_STRAIN"`). If omitted, common LIGO/Virgo preset channel names are tried for `.gwf` files. |
 
 For `detectors = ["ET"]`, provide separate entries for `ET1`, `ET2` and `ET3` in `strain_files`, `strain_channels`, `psd_files` and `asd_files`.
@@ -816,6 +818,7 @@ values = { M_c = 28.0, eta = 0.234, s1_x = 0.4, s1_y = -0.2, s1_z = 0.3, s2_x = 
 
 - **Reference:** it must be close to the best fit, because the bins are accurate only near it. There is no search for it. `values` are in likelihood space, with `eta` and Cartesian spins.
 - **Correction after the run:** each sample is evaluated again on every frequency, and the samples are drawn again by the ratio of the two likelihoods. `log_Z` and `ess` in `diagnostics.json` are corrected too. `binning_efficiency` is the share of the samples that the correction keeps. Below 0.4, Jim logs a warning. Do not use such a run: choose a reference closer to the best fit or a smaller `epsilon`. The correction cannot bring back a region that the bins suppressed.
+- **Calibration errors:** with `calibration_files` in `[data]`, the sampler uses the mean calibration. After the run, each sample is weighted by its likelihood averaged over the calibration errors, and the samples are drawn again. `log_Z` and `ess` are corrected too. `calibration_efficiency` is the share of the samples that these weights keep, and a low value gives a warning.
 - **Check after the run:** up to 256 of the corrected samples are compared with the portable code on every frequency. `checked_largest_difference` is the largest difference of the log likelihood. Above 0.5, Jim logs a warning.
 - **Binaries without precession angles:** for about 0.2% of binaries with isotropic spins, the angles of IMRPhenomXPHM have no usable solution. Their likelihood is zero. LALSimulation finds the same binaries and changes to other angles.
 - **Averaged phase:** `phase_marginalization = true` needs a prior that does not change when both in-plane spins turn by the same angle. Use the spin angles as in the profile, a `uniform_sphere` prior for each spin, or its magnitude and angles with a uniform `s1_phi` or `s2_phi` over 2π. Priors on `s1_x`, `s1_y`, `s2_x` or `s2_y` are refused. So are fixed values of them, unless both components of that spin are fixed to zero.

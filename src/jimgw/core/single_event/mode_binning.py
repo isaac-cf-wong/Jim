@@ -22,10 +22,15 @@ from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
 )
 
 from jimgw.core.single_event import mode_binning_native as native
+from jimgw.core.single_event.aligned.likelihood import calibration_curve
 from jimgw.core.single_event.detector import GroundBased2G
 from jimgw.core.single_event.likelihood import (
     HeterodynedTransientLikelihoodFD,
     SingleEventLikelihood,
+)
+from jimgw.core.single_event.mode_calibration import (
+    CalibrationErrors,
+    integrate_calibration,
 )
 from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
 from jimgw.core.single_event.utils import FixedParameters, apply_fixed_parameters
@@ -206,6 +211,11 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             the error of the interpolation. The compiler ``c++`` or ``nvcc`` is needed, building
             takes a minute or two, and the likelihood then has no gradient. The waveform cache
             does not use the kernel.
+        calibration: Prior of the calibration errors for each detector name, with the node
+            frequencies ``f`` in Hz, evenly spaced in their logarithm, the means ``mu_A`` and
+            ``mu_phi`` and the standard deviations ``sigma_A`` and ``sigma_phi`` of the relative
+            amplitude and the phase in radians. The waveform is multiplied by the calibration.
+            ``evaluate`` uses the mean, and ``evaluate_with_calibration`` averages over the errors.
     """
 
     def __init__(
@@ -222,6 +232,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         phase_marginalization: bool = False,
         n_phases: int = 1024,
         compiled: bool = False,
+        calibration: Optional[Mapping[str, Mapping[str, np.ndarray]]] = None,
     ) -> None:
         if compiled:
             native.check_platform()
@@ -289,6 +300,9 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         angles = 2 * np.pi * np.arange(n_phases) / n_phases
         self._turns = jnp.exp(1j * np.arange(1, _ORDERS.max() + 1)[:, None] * angles)
         self._sources = tuple(detectors)
+        self._calibration, self._calibration_factors = self._read_calibration(
+            calibration
+        )
         self._set_clock()
         self._reference = self._choose_reference()
         self._summaries = self._summarize(self._edges)
@@ -375,7 +389,37 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         weight = np.zeros(len(self.frequencies))
         place = np.searchsorted(np.asarray(self.frequencies), np.asarray(own))
         weight[place] = 4 * float(self.df) / np.asarray(psd)
-        return weight
+        return weight * np.abs(self._calibration_factors[index]) ** 2
+
+    def _weighted_data(self, index: int) -> np.ndarray:
+        """Return the complex conjugate of the data of a detector times its weight, at the mean calibration."""
+        own, strain, _ = self.detector_data_in_frequency_range(index)
+        data = np.zeros(len(self.frequencies), dtype=complex)
+        place = np.searchsorted(np.asarray(self.frequencies), np.asarray(own))
+        data[place] = np.asarray(strain)
+        return (data / self._calibration_factors[index]).conj() * self._detector_weight(
+            index
+        )
+
+    def _read_calibration(
+        self, calibration: Optional[Mapping[str, Mapping[str, np.ndarray]]]
+    ) -> tuple[Optional[tuple[CalibrationErrors, ...]], list[np.ndarray]]:
+        """Return the prior of the calibration errors and the factor of the mean calibration."""
+        names = [detector.name for detector in self._sources]
+        if calibration is None:
+            return None, [np.ones(len(self.frequencies), dtype=complex) for _ in names]
+        if set(calibration) != set(names):
+            raise ValueError(
+                f"'calibration' must name exactly the detectors {names}, got {sorted(calibration)}."
+            )
+        errors, factors = [], []
+        for name in names:
+            given = calibration[name]
+            basis, factor = calibration_curve(np.asarray(self.frequencies), given)
+            widths = (jnp.asarray(given[key]) for key in ("sigma_A", "sigma_phi"))
+            errors.append(CalibrationErrors(jnp.asarray(basis), *widths))
+            factors.append(factor)
+        return tuple(errors), factors
 
     def _choose_reference(self) -> ModeWaveform:
         """Return the waveform of the reference, with a reference for each mode that does not vanish."""
@@ -466,12 +510,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         )[owner]
         summaries = []
         for i, detector in enumerate(self._sources):
-            own, strain, _ = (
-                np.asarray(x) for x in self.detector_data_in_frequency_range(i)
-            )
-            place, weight = np.searchsorted(frequencies, own), self._detector_weight(i)
-            weighted = np.zeros(len(frequencies), dtype=complex)
-            weighted[place] = strain.conj() * weight[place]
+            weight, weighted = self._detector_weight(i), self._weighted_data(i)
             sky = {"p": reference.plus, "c": reference.cross}
             twist = np.asarray(detector.fd_response(self.frequencies, sky, params))
             gmst = cached_greenwich_mean_sidereal_time(detector.data.trigger_time)
@@ -739,6 +778,69 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
                 over = jax.jit(jax.vmap(compiled, in_axes=(0, *[None] * len(tables))))
                 self._every_frequency = lambda points: over(points, *tables)
         return np.asarray(self._every_frequency(dict(samples)))
+
+    def evaluate_with_calibration(self, params: Mapping[str, FloatLike]) -> FloatScalar:
+        """Evaluate the likelihood on every frequency, averaged over the calibration errors.
+
+        The other methods use the mean calibration.
+
+        Args:
+            params: Parameters as for ``evaluate``.
+
+        Returns:
+            FloatScalar: The log likelihood with the calibration errors integrated out.
+
+        Raises:
+            ValueError: If the likelihood was built without ``calibration``.
+        """
+        if self._calibration is None:
+            raise ValueError("The likelihood was built without 'calibration'.")
+        prepared = self._prepare_parameters(params)
+        waveform = self._mode_waveform(self.frequencies, prepared)
+        sky = {"p": waveform.plus, "c": waveform.cross}
+        responses = self._earth_frame_responses(
+            self.frequencies, sky, self._in_earth_frame(prepared)
+        )
+        groups = (
+            jnp.zeros((len(self._turns), len(MODES)))
+            .at[_ORDERS - 1, np.arange(len(MODES))]
+            .set(1.0)
+        )
+        strains = [groups @ (waveform.modes * response) for response in responses]
+        turns = (
+            self._turns
+            if self.phase_marginalization
+            else jnp.ones_like(self._turns[:, :1])
+        )
+        # The sums over the data must be numbers, also if this function is being traced.
+        with jax.ensure_compile_time_eval():
+            sources = range(len(self._sources))
+            data = [jnp.asarray(self._weighted_data(i)) for i in sources]
+            weights = [jnp.asarray(self._detector_weight(i)) for i in sources]
+        value = integrate_calibration(strains, data, weights, self._calibration, turns)
+        refused = msa_angles_fail(*self._binary(prepared), self._f_ref)
+        return jnp.where(refused, -jnp.inf, value)
+
+    def evaluate_samples_with_calibration(
+        self, samples: Mapping[str, Array]
+    ) -> np.ndarray:
+        """Evaluate many points with the calibration errors integrated out.
+
+        Args:
+            samples: Parameters as for ``evaluate``, each an array with one value for each point.
+
+        Returns:
+            np.ndarray: The log likelihood of each point.
+        """
+        one = self.evaluate_with_calibration
+        # Several points at a time keep a GPU busy.
+        over = jax.jit(lambda points: jax.lax.map(one, points, batch_size=16))
+        return np.asarray(over(dict(samples)))
+
+    @property
+    def has_calibration_errors(self) -> bool:
+        """Whether ``evaluate_with_calibration`` can be used."""
+        return self._calibration is not None
 
     def _generate_waveform(self, params: Mapping[str, FloatLike]) -> ModeWaveform:
         """Return the waveform at the bin edges, at a distance of 1 Mpc."""

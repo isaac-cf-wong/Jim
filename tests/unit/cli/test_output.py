@@ -193,8 +193,11 @@ def test_the_corner_plot_is_written(tmp_path, names):
 class _Binned(ModeBinnedTransientLikelihoodFD):
     """A binned likelihood without data, with a known value on every frequency."""
 
-    def __init__(self, fails=False, kernel_error=0.0, zero_below=-1.0):
+    def __init__(
+        self, fails=False, kernel_error=0.0, zero_below=-1.0, calibration=None
+    ):
         self._fails, self._error, self._zero = fails, kernel_error, zero_below
+        self._calibration = calibration
 
     def evaluate_every_frequency(self, params):
         if self._fails:
@@ -205,6 +208,11 @@ class _Binned(ModeBinnedTransientLikelihoodFD):
     def evaluate_samples_every_frequency(self, samples):
         """Stand for the compiled kernel."""
         return np.asarray(self.evaluate_every_frequency(samples)) + self._error
+
+    def evaluate_samples_with_calibration(self, samples):
+        """Return a likelihood that the calibration errors change by a known function."""
+        value = np.asarray(self.evaluate_every_frequency(samples))
+        return value + self._calibration(np.asarray(samples["doubled"]) / 2)
 
 
 class _Double:
@@ -308,6 +316,48 @@ def test_the_kernel_is_compared_with_the_portable_code(tmp_path, caplog, error, 
     assert found["checked_samples"] == 256
     np.testing.assert_allclose(found["checked_largest_difference"], abs(error))
     assert ("portable code" in caplog.text) == warned
+
+
+@pytest.mark.parametrize(("slope", "warned"), [(1.0, False), (30.0, True)])
+def test_calibration_errors_are_included_by_weights(tmp_path, caplog, slope, warned):
+    """A change of slope s turns a uniform density into exp(s x), with a known mean and evidence."""
+    likelihood = _Binned(calibration=lambda x: slope * x)
+    found, samples = _write(tmp_path, 0.0, likelihood, count=20000)
+    grown = np.expm1(slope) / slope
+    mean = (1 + 1 / np.expm1(slope)) - 1 / slope
+    np.testing.assert_allclose(samples["x"].mean(), mean, atol=4e-3)
+    expected = (slope - 2) * samples["x"]
+    np.testing.assert_allclose(samples["log_likelihood"], expected, atol=1e-12)
+    np.testing.assert_allclose(found["log_Z"], 1.5 + np.log(grown), atol=1e-3)
+    np.testing.assert_allclose(
+        found["calibration_log_Z_change"], np.log(grown), atol=1e-3
+    )
+    efficiency = 2 * np.tanh(slope / 2) / slope
+    np.testing.assert_allclose(found["calibration_efficiency"], efficiency, atol=1e-3)
+    assert ("by weights" in caplog.text) == warned
+
+
+def test_each_copy_of_a_sample_gets_its_own_value(tmp_path):
+    """The weights for the bins leave copies, which are evaluated once for the calibration."""
+    likelihood = _Binned(calibration=lambda x: x)
+    found, samples = _write(tmp_path, lambda x: 3 * x, likelihood)
+    assert len(np.unique(samples["x"])) < len(samples["x"])
+    np.testing.assert_allclose(samples["log_likelihood"], -samples["x"])
+    np.testing.assert_allclose(
+        found["log_Z"], 1.5 + np.log(-np.expm1(-2) / 2), atol=1e-2
+    )
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_missing_calibration_errors_are_reported(tmp_path, caplog, fails):
+    def change(x):
+        if fails:
+            raise RuntimeError("no memory")
+        return np.full_like(x, np.nan)
+
+    found, samples = _write(tmp_path, 0.0, _Binned(calibration=change))
+    assert "The calibration errors are not included" in caplog.text
+    assert "calibration_efficiency" not in found and len(samples["x"]) == 1000
 
 
 def test_other_likelihoods_are_not_corrected(tmp_path):
