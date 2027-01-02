@@ -11,6 +11,8 @@ from jax.scipy.special import logsumexp
 
 from jimgw.core.single_event.detector import get_ET, get_H1, get_L1, get_V1
 from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+from jimgw.core.single_event.single_site import equivalent_positions, single_site
+from jimgw.core.single_event.time_utils import greenwich_mean_sidereal_time
 from jimgw.core.single_event.transform_utils import spin_angles_to_cartesian_spin
 from jimgw.core.single_event.transforms import SpinAnglesToCartesianSpinTransform
 from jimgw.core.single_event.waveform import RippleIMRPhenomD, RippleIMRPhenomXPHM
@@ -801,3 +803,41 @@ def test_kernel_identity_has_all_that_the_response_depends_on():
     other = copy.copy(detectors[1])
     other.__class__ = type("Other", (type(other),), {"__module__": "elsewhere"})
     assert identity([detectors[0], other]) is None
+
+
+def test_one_site_cannot_tell_eight_sky_positions_apart(network):
+    """The turned and mirrored sources give the same likelihood, for a precessing binary."""
+    detectors, waveform = network
+    likelihood = ModeBinnedTransientLikelihoodFD(
+        detectors[:1],
+        waveform,
+        reference_parameters=REFERENCE,
+        f_min=F_MIN,
+        f_max=500.0,
+        phase_marginalization=True,
+        n_phases=4096,
+    )
+    angles = {"theta_jn": 1.1, "phi_jl": 1.0, "tilt_1": 1.0, "tilt_2": 0.8}
+    angles |= {"phi_12": 2.0, "a_1": 0.7, "a_2": 0.4, "q": 0.7, "M_c": 28.0}
+    angles |= {"ra": 1.375, "dec": -0.8, "psi": 0.4, "t_c": 0.004, "d_L": 500.0}
+    site = single_site(detectors[:1])
+    assert site is not None
+    found = equivalent_positions(
+        {k: np.array([v]) for k, v in angles.items()},
+        *site,
+        float(greenwich_mean_sidereal_time(GPS)),
+        np.asarray(detectors[0].vertex),
+    )
+    assert found is not None
+    spins = SpinAnglesToCartesianSpinTransform(freq_ref=20.0)
+    points = []
+    for p in found:
+        x = spins.forward(
+            {k: jnp.asarray(v[0]) for k, v in p.items()} | {"phase_c": 0.0}
+        )
+        q = x.pop("q")
+        points.append(x | {"eta": q / (1 + q) ** 2})
+    stacked = {k: jnp.stack([jnp.asarray(p[k]) for p in points]) for k in points[0]}
+    values = likelihood.evaluate_samples_every_frequency(stacked)
+    assert np.ptp([p["iota"] for p in points]) > 0.1
+    np.testing.assert_allclose(values, values[0], rtol=0, atol=1e-4)

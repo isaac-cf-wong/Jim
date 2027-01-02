@@ -15,6 +15,8 @@ import tomli_w
 from jimgw.core.single_event.detector import GroundBased2G
 from jimgw.core.single_event.helpers import to_likelihood_space
 from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
+from jimgw.core.single_event.single_site import equivalent_positions, single_site
+from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
 from jimgw.core.transforms import BijectiveTransform, NtoMTransform
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ def write_outputs(jim, cfg) -> None:
     array_diag = {k: v for k, v in diagnostics.items() if np.ndim(v) > 0}
     if isinstance(jim.likelihood, ModeBinnedTransientLikelihoodFD):
         samples = _weigh_samples(jim, samples, scalar_diag)
+        samples = _exchange_positions(jim, samples, scalar_diag)
         scalar_diag.update(_check_samples(jim, samples))
         if jim.likelihood.has_calibration_errors:
             samples = _include_calibration(jim, samples, scalar_diag)
@@ -178,6 +181,80 @@ def _draw_by_weight(
     chosen = np.searchsorted(total / total[-1], steps, side="right")
     chosen = rng.permutation(np.minimum(chosen, np.flatnonzero(weights)[-1]))
     return chosen, efficiency, shift
+
+
+def _exchange_positions(
+    jim, samples: dict[str, np.ndarray], diagnostics: dict
+) -> dict[str, np.ndarray]:
+    """Draw each sample again among the sky positions that detectors at one site cannot tell apart.
+
+    The sampler rarely moves between them, so their shares are random. Each of the eight positions
+    is drawn by its likelihood and prior. This keeps the posterior, also if they differ.
+    """
+    likelihood = jim.likelihood
+    site = single_site(likelihood.detectors)
+    if site is None:
+        return samples
+    names = list(jim.prior_parameter_names)
+    _, first, copies = np.unique(
+        np.column_stack([samples[name] for name in names]),
+        axis=0,
+        return_index=True,
+        return_inverse=True,
+    )
+    detector = likelihood.detectors[0]
+    positions = None
+    try:
+        if likelihood.phase_marginalization:
+            positions = equivalent_positions(
+                {name: np.asarray(samples[name], float)[first] for name in names},
+                *site,
+                float(cached_greenwich_mean_sidereal_time(detector.data.trigger_time)),
+                np.asarray(detector.vertex),
+            )
+        if positions is None:
+            logger.warning(
+                "The detectors are at one site, which leaves eight sky positions. Their shares are "
+                "not corrected, so do not use them. The correction needs phase_marginalization and "
+                "priors on ra, dec, psi, theta_jn, phi_jl and the time, with the angles counted "
+                "from zero."
+            )
+            return samples
+        prior = jax.jit(jax.vmap(jim.prior.log_prob))
+        values = np.stack(
+            [
+                likelihood.evaluate_samples_every_frequency(_likelihood_points(jim, p))
+                for p in positions
+            ]
+        )
+        # The positions have equal areas on the sky, but not equal ranges of the declination.
+        weights = values + np.stack(
+            [np.asarray(prior(p)) - np.log(np.cos(p["dec"])) for p in positions]
+        )
+    except Exception as exc:  # noqa: BLE001 - output generation must not fail a run
+        logger.warning("The eight sky positions are not exchanged: %s", exc)
+        return samples
+    if np.isnan(weights).any() or not np.isfinite(weights.max(0)).all():
+        logger.warning(
+            "The eight sky positions are not exchanged, because the likelihood is not a number "
+            "for some of them."
+        )
+        return samples
+    copies = copies.ravel()
+    total = np.cumsum(np.exp(weights - weights.max(0)), axis=0)[:, copies]
+    drawn = np.random.default_rng(0).random(len(copies)) * total[-1]
+    chosen = (total <= drawn).sum(0)
+    diagnostics.update(
+        site_positions=len(positions), site_moved=float(np.mean(chosen != 0))
+    )
+    return (
+        samples
+        | {
+            name: np.stack([p[name] for p in positions])[chosen, copies]
+            for name in names
+        }
+        | {"log_likelihood": values[chosen, copies]}
+    )
 
 
 def _include_calibration(

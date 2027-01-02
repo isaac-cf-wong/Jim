@@ -13,18 +13,22 @@ from jimgw.cli._data import build_data
 from jimgw.cli._jim import build_jim
 from jimgw.cli._likelihood import build_likelihood
 from jimgw.cli._output import (
+    _exchange_positions,
     _injection_truths_in_prior_space,
     _save_corner,
     write_outputs,
 )
 from jimgw.cli._prior import build_prior
 from jimgw.cli._waveform import build_waveform
+from jimgw.core.single_event.data import Data
+from jimgw.core.single_event.detector import GroundBased2G, get_H1, get_L1
 from jimgw.core.single_event.helpers import (
     get_default_likelihood_transforms,
     get_default_periodic,
     get_default_sample_transforms,
 )
 from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
+from jimgw.core.single_event.single_site import equivalent_positions, single_site
 from jimgw.core.single_event.time_utils import (
     greenwich_mean_sidereal_time as compute_gmst,
 )
@@ -198,6 +202,7 @@ class _Binned(ModeBinnedTransientLikelihoodFD):
     ):
         self._fails, self._error, self._zero = fails, kernel_error, zero_below
         self._calibration = calibration
+        self.detectors, self.phase_marginalization = [get_H1(), get_L1()], True
 
     def evaluate_every_frequency(self, params):
         if self._fails:
@@ -363,3 +368,86 @@ def test_missing_calibration_errors_are_reported(tmp_path, caplog, fails):
 def test_other_likelihoods_are_not_corrected(tmp_path):
     found, _ = _write(tmp_path, 9.0, SimpleNamespace())
     assert not [name for name in found if name.startswith(("binning", "checked"))]
+
+
+class _OneSite(_Binned):
+    """A likelihood for one detector that prefers the northern sky by a factor of three."""
+
+    def __init__(self, fails=False):
+        super().__init__(fails=fails)
+        detector = get_H1()
+        detector.set_data(
+            Data.from_td(
+                jnp.zeros(16), 1 / 16, start_time=GPS_TIME - 0.5, trigger_time=GPS_TIME
+            )
+        )
+        self.detectors = [detector]
+
+    def evaluate_samples_every_frequency(self, samples):
+        if self._fails:
+            raise RuntimeError("no memory")
+        return np.where(np.asarray(samples["dec"]) > 0, np.log(3.0), 0.0)
+
+
+def _exchange(likelihood, count=40000, **change):
+    """Return samples that all start close to one sky position, after the exchange."""
+    rng = np.random.default_rng(1)
+    samples = {"ra": 1.0, "dec": 0.9, "psi": 0.4, "theta_jn": 1.1, "phi_jl": 1.0}
+    samples = {k: v + 0.01 * rng.random(count) for k, v in samples.items()}
+    samples |= {"t_c": np.zeros(count), "log_likelihood": np.full(count, np.log(3.0))}
+    samples |= change
+    jim = SimpleNamespace(
+        likelihood=likelihood,
+        likelihood_transforms=[],
+        prior_parameter_names=tuple(k for k in samples if k != "log_likelihood"),
+        prior=SimpleNamespace(log_prob=lambda p: jnp.log(jnp.cos(p["dec"]))),
+    )
+    found = {}
+    return samples, _exchange_positions(jim, samples, found), found
+
+
+def test_positions_of_one_site_get_their_shares():
+    """Each of the eight positions has the share of its likelihood, whatever the sampler found."""
+    likelihood = _OneSite()
+    before, drawn, found = _exchange(likelihood)
+    detector = likelihood.detectors[0]
+    assert isinstance(detector, GroundBased2G)
+    middle = {k: np.array([np.mean(v)]) for k, v in before.items()}
+    site = single_site([detector])
+    assert site is not None
+    places = equivalent_positions(
+        middle,
+        *site,
+        float(compute_gmst(GPS_TIME)),
+        np.asarray(detector.vertex),
+    )
+    assert places is not None
+
+    def direction(p):
+        flat = np.cos(p["dec"])
+        return np.stack(
+            [flat * np.cos(p["ra"]), flat * np.sin(p["ra"]), np.sin(p["dec"])], -1
+        )
+
+    nearness = direction(drawn) @ np.concatenate([direction(p) for p in places]).T
+    assert nearness.max(1).min() > np.cos(0.03)
+    shares = np.bincount(nearness.argmax(1), minlength=8) / len(nearness)
+    expected = np.array([3.0 if p["dec"][0] > 0 else 1.0 for p in places])
+    assert len(set(expected)) == 2
+    np.testing.assert_allclose(shares, expected / expected.sum(), atol=0.01)
+    np.testing.assert_allclose(
+        drawn["log_likelihood"], np.where(drawn["dec"] > 0, np.log(3.0), 0.0)
+    )
+    assert found == {"site_positions": 8, "site_moved": pytest.approx(1 - shares[0])}
+
+
+@pytest.mark.parametrize(
+    ("fails", "change", "text"),
+    [
+        (True, {}, "are not exchanged"),
+        (False, {"ra": np.full(40000, -1.0)}, "counted from zero"),
+    ],
+)
+def test_positions_stay_if_they_cannot_be_exchanged(caplog, fails, change, text):
+    before, after, found = _exchange(_OneSite(fails), **change)
+    assert after is before and not found and text in caplog.text
