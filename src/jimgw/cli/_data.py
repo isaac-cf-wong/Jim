@@ -1,7 +1,10 @@
 import logging
+from collections.abc import Mapping
 from typing import Optional, assert_never
 
 import jax
+from jaxtyping import Array
+from ripplegw.interfaces import Waveform
 
 from jimgw.cli._config import (
     DataConfig,
@@ -12,6 +15,7 @@ from jimgw.cli._config import (
 from jimgw.core.single_event.data import Data, PowerSpectrum
 from jimgw.core.single_event.detector import DETECTOR_PRESETS, GroundBased2G
 from jimgw.core.single_event.helpers import to_likelihood_space
+from jimgw.typing import FloatLike
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +107,27 @@ def read_psd(
     return PowerSpectrum.from_file(str(path), is_asd=is_asd)
 
 
+class _CompiledWaveform:
+    """A waveform that JAX compiles once and uses for all detectors.
+
+    Without this, JAX runs each operation of the waveform on its own.
+    """
+
+    def __init__(self, waveform: Waveform) -> None:
+        self._waveform = waveform
+        self._call = jax.jit(waveform.__call__)
+        self.parameter_names = waveform.parameter_names
+
+    def __call__(
+        self, frequency: Array, params: Mapping[str, FloatLike]
+    ) -> dict[str, Array]:
+        names = self.parameter_names
+        return self._call(frequency, {name: params[name] for name in names})
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._waveform, name)
+
+
 def _load_injection(
     ifos: list[GroundBased2G],
     cfg: InjectionDataConfig,
@@ -146,9 +171,10 @@ def _load_injection(
 
     # The conversion reads the trigger time from the data, so the segments come first.
     parameters = to_likelihood_space(cfg.injection_parameters, ifos, waveform)
+    compiled = _CompiledWaveform(waveform)
     for ifo in ifos:
         logger.info("Injecting signal into %s", ifo.name)
-        ifo.inject_signal(waveform, parameters)
+        ifo.inject_signal(compiled, parameters)
 
 
 def _load_files(ifos: list[GroundBased2G], cfg: FileDataConfig) -> None:
